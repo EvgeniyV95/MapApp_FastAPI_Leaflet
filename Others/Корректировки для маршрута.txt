@@ -1,0 +1,478 @@
+Задача понятна: два слоя линейной геометрии → граф дорог → кратчайший путь. Самый короткий путь по коду — pgRouting (расширение для PostgreSQL), он идеально ложится в вашу PostGIS-обвязку. Вот полный набор правок.
+
+Предварительное условие
+На сервере PostgreSQL нужно расширение pgRouting (проверка: SELECT * FROM pg_available_extensions WHERE name = 'pgrouting';; в apt это пакет postgresql-XX-pgrouting). Если поставить его нельзя — скажите, переделаю на роутинг в Python через networkx. requirements.txt менять не нужно, всё остальное — серверная часть.
+
+1. models.py — добавить модель рёбер графа
+python
+class RouteEdge(Base):
+    """Ребро пешеходного графа маршрутизации.
+
+    Таблицу создаёт и наполняет само приложение при старте: из слоёв
+    дорог highway-line-* дампятся отдельные отрезки LineString. Колонки
+    source/target и таблицу вершин добавляет pgRouting (pgr_createTopology),
+    поэтому в маппинге они не объявлены — обращения к ним идут сырым SQL.
+    """
+
+    __tablename__ = "route_edges"
+    __table_args__ = {"schema": SCHEMA}
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    layer: Mapped[str] = mapped_column(String(16), index=True)
+    cost: Mapped[float | None] = mapped_column()  # длина ребра в метрах
+    geom = mapped_column(Geometry("MULTILINESTRING", srid=4326))
+ORM-модели для самих таблиц дорог не нужны: они читаются только сырым SQL при сборке графа, а имя геометрической колонки определяется по geometry_columns, а не по предположению «она называется geom».
+
+2. Новый файл routing.py
+python
+"""Пешеходная маршрутизация: сборка графа и поиск пути.
+
+Сеть строится один раз при старте из слоёв дорог highway-line-*:
+MultiLineString дампится до отдельных LineString и складывается в
+собственную таблицу route_edges, pgRouting строит по ней топологию
+(source/target + таблица вершин). Исходные справочники не изменяются.
+
+Поиск пути — pgr_dijkstra по неориентированному графу: для пешехода
+направление односторонних улиц не важно. Геометрия маршрута собирается
+из GeoJSON рёбер с восстановлением направления сегментов; «последняя
+миля» от кликнутой точки до ближайшей вершины графа — прямая.
+"""
+
+import json
+import logging
+import math
+
+from sqlalchemy import func, select, text
+
+from database import SCHEMA
+from models import RouteEdge
+
+logger = logging.getLogger(__name__)
+
+SRID = 4326
+
+#: Ключ слоя → имя исходной таблицы. Если в БД имена другие — поправить здесь.
+HIGHWAY_TABLES = {
+    "ms": "highway-line-ms",
+    "osm": "highway-line-osm",
+}
+
+#: Категории OSM, по которым пешеходу идти нельзя (колонка highway).
+NOT_WALKABLE = ("motorway", "motorway_link", "trunk", "trunk_link")
+
+#: Допуск стыковки концов отрезков в градусах (~1 м).
+TOPOLOGY_TOLERANCE = 1e-5
+
+#: Средняя скорость пешехода, м/с (~4.9 км/ч).
+WALK_SPEED_MPS = 1.35
+
+EDGES_TABLE = f"{SCHEMA}.route_edges"
+VERTICES_TABLE = f"{SCHEMA}.route_edges_vertices_pgr"
+
+
+class RoutingNotReady(Exception):
+    """Граф маршрутизации недоступен: нет pgRouting или сеть пуста."""
+
+
+def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Расстояние между двумя точками WGS 84 в метрах."""
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = p2 - p1
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+async def _columns(conn, schema_name: str, table: str) -> set[str]:
+    rows = (await conn.execute(text(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema = :schema AND table_name = :name"
+    ), {"schema": schema_name, "name": table})).all()
+    return {r[0] for r in rows}
+
+
+async def _find_source_table(conn, table: str) -> tuple[str, str] | None:
+    """Ищет слой дорог в geometry_columns: схема проекта или public.
+
+    Возвращает (schema, имя геометрической колонки), если тип — LINESTRING
+    или MULTILINESTRING. Не угадываем имя колонки — берём фактическое.
+    """
+    rows = (await conn.execute(text(
+        "SELECT f_table_schema, f_geometry_column, type FROM geometry_columns "
+        "WHERE f_table_name = :name"
+    ), {"name": table})).all()
+    preferred = [r for r in rows if r[0] == SCHEMA] or rows
+    for schema_name, geomcol, gtype in preferred:
+        if (gtype or "").upper().endswith("LINESTRING"):
+            return schema_name, geomcol
+    return None
+
+
+async def _load_layer(conn, layer: str, table: str) -> None:
+    filled = (await conn.execute(text(
+        f"SELECT count(*) FROM {EDGES_TABLE} WHERE layer = :layer"
+    ), {"layer": layer})).scalar()
+    if filled:
+        logger.info("routing: слой %s уже загружен (%s рёбер)", layer, filled)
+        return
+
+    src = await _find_source_table(conn, table)
+    if src is None:
+        logger.warning(
+            "routing: таблица %s не найдена или без линейной геометрии — слой %s пропущен",
+            table, layer,
+        )
+        return
+    schema_name, geomcol = src
+
+    cols = await _columns(conn, schema_name, table)
+    where = ["ST_SRID(seg.g) = 4326", "NOT ST_IsEmpty(seg.g)"]
+    if "highway" in cols:
+        bad = ", ".join(f"'{c}'" for c in NOT_WALKABLE)
+        where.append(f"(src.highway IS NULL OR src.highway NOT IN ({bad}))")
+
+    logger.info("routing: загружаем слой %s из %s.%s", layer, schema_name, table)
+    await conn.execute(text(f"""
+        INSERT INTO {EDGES_TABLE} (layer, geom)
+        SELECT :layer, ST_Multi(seg.g)
+        FROM {schema_name}."{table}" src
+        CROSS JOIN LATERAL (SELECT (ST_Dump(src.{geomcol})).geom AS g) seg
+        WHERE {' AND '.join(where)}
+    """), {"layer": layer})
+
+    await conn.execute(text(
+        f"UPDATE {EDGES_TABLE} SET cost = ST_Length(geom::geography) "
+        "WHERE layer = :layer AND cost IS NULL"
+    ), {"layer": layer})
+
+    # pgr_createTopology добавляет source/target и таблицу вершин. Первый
+    # запуск размечает рёбра первого слоя, второй добирает оставшиеся
+    # (clean := false не пересоздаёт уже размеченные строки).
+    await conn.execute(text(
+        "SELECT pgr_createTopology(:table, :tol, 'geom', 'id', rows_where := :rows)"
+    ), {"table": EDGES_TABLE, "tol": TOPOLOGY_TOLERANCE, "rows": f"layer = '{layer}'"})
+
+    await conn.execute(text(
+        f"CREATE INDEX IF NOT EXISTS route_edges_src_idx ON {EDGES_TABLE} (source)"))
+    await conn.execute(text(
+        f"CREATE INDEX IF NOT EXISTS route_edges_tgt_idx ON {EDGES_TABLE} (target)"))
+    await conn.execute(text(
+        f"CREATE INDEX IF NOT EXISTS route_edges_vert_gix "
+        f"ON {VERTICES_TABLE} USING gist (the_geom)"))
+
+
+async def ensure_route_network(conn) -> None:
+    """Создаёт pgRouting и собирает граф, если он ещё пуст.
+
+    Вызывается в lifespan после create_all (route_edges уже существует).
+    """
+    await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pgrouting"))
+    for layer, table in HIGHWAY_TABLES.items():
+        await _load_layer(conn, layer, table)
+    total = (await conn.execute(text(f"SELECT count(*) FROM {EDGES_TABLE}"))).scalar()
+    logger.info("routing: граф готов, рёбер: %s", total)
+
+
+async def _nearest_vertex(session, lat: float, lon: float) -> tuple[int, float]:
+    """Ближайшая вершина графа: (id, метры). KNN-оператор <-> идёт по GiST."""
+    row = (await session.execute(text(
+        f"SELECT id, ST_Distance(the_geom::geography, "
+        f"ST_SetSRID(ST_MakePoint(:lon, :lat), {SRID})::geography) AS d "
+        f"FROM {VERTICES_TABLE} "
+        f"ORDER BY the_geom <-> ST_SetSRID(ST_MakePoint(:lon, :lat), {SRID}) LIMIT 1"
+    ), {"lat": lat, "lon": lon})).first()
+    if row is None:
+        raise RoutingNotReady(f"Таблица вершин {VERTICES_TABLE} пуста")
+    return row.id, float(row.d)
+
+
+def _oriented_parts(geom: dict, prev_pt: list[float]) -> list:
+    """Части MultiLineString в направлении маршрута.
+
+    Сторона ребра, чья первая точка ближе к предыдущей точке пути,
+    становится началом — иначе линия на карте рисуется «лесенкой».
+    """
+    parts = geom.get("coordinates") or []
+    if not parts:
+        return []
+    first, last = parts[0][0], parts[-1][-1]
+    d_fwd = (first[0] - prev_pt[0]) ** 2 + (first[1] - prev_pt[1]) ** 2
+    d_rev = (last[0] - prev_pt[0]) ** 2 + (last[1] - prev_pt[1]) ** 2
+    if d_rev < d_fwd:
+        return [part[::-1] for part in reversed(parts)]
+    return parts
+
+
+async def find_route(session, layer: str, lat1: float, lon1: float,
+                     lat2: float, lon2: float) -> dict | None:
+    """Пешеходный маршрут между двумя точками.
+
+    Возвращает GeoJSON FeatureCollection с одной фичей-линией и
+    метаданными (length_m, time_min, snapped_m, warnings).
+    None — путь не найден; RoutingNotReady — граф не построен.
+    """
+    layer_sql = ""
+    if layer in HIGHWAY_TABLES:
+        layer_sql = f"WHERE layer = '{layer}'"
+    edges_sql = f"SELECT id, source, target, cost FROM {EDGES_TABLE} {layer_sql}"
+
+    start_vid, start_dist = await _nearest_vertex(session, lat1, lon1)
+    end_vid, end_dist = await _nearest_vertex(session, lat2, lon2)
+
+    rows = (await session.execute(text(
+        "SELECT seq, node, edge, agg_cost "
+        "FROM pgr_dijkstra(:edges_sql, :start_vid, :end_vid, directed := false) "
+        "ORDER BY seq"
+    ), {"edges_sql": edges_sql, "start_vid": start_vid, "end_vid": end_vid})).all()
+    if not rows:
+        return None
+
+    edge_ids = [r.edge for r in rows if r.edge != -1]
+    length_m = float(rows[-1].agg_cost or 0.0) + start_dist + end_dist
+
+    geoms: dict[int, dict] = {}
+    if edge_ids:
+        for r in (await session.execute(
+            select(RouteEdge.id, func.ST_AsGeoJSON(RouteEdge.geom, 6).label("gj"))
+            .where(RouteEdge.id.in_(edge_ids))
+        )).all():
+            geoms[r[0]] = json.loads(r[1])
+
+    coords: list[list[float]] = [[lon1, lat1]]
+    for eid in edge_ids:
+        geom = geoms.get(eid)
+        if not geom:
+            continue
+        for part in _oriented_parts(geom, coords[-1]):
+            for pt in part:
+                if pt != coords[-1]:
+                    coords.append(pt)
+    coords.append([lon2, lat2])
+
+    warnings = []
+    if start_dist > 300:
+        warnings.append(f"старт в {round(start_dist)} м от дорожной сети")
+    if end_dist > 300:
+        warnings.append(f"финиш в {round(end_dist)} м от дорожной сети")
+
+    return {
+        "type": "FeatureCollection",
+        "length_m": round(length_m),
+        "time_min": round(length_m / (WALK_SPEED_MPS * 60), 1),
+        "snapped_m": {"start": round(start_dist), "end": round(end_dist)},
+        "warnings": warnings,
+        "features": [{
+            "type": "Feature",
+            "properties": {"kind": "route", "layer": layer},
+            "geometry": {"type": "LineString", "coordinates": coords},
+        }],
+    }
+3. Новый файл routers/route.py
+python
+"""Пешеходные маршруты: HTTP-эндпоинт над routing.py."""
+
+import json
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from database import get_session
+from routing import RoutingNotReady, find_route
+
+router = APIRouter(prefix="/api/route", tags=["Route"])
+
+
+@router.get("")
+async def get_route(
+    start_lat: float = Query(ge=-90, le=90),
+    start_lon: float = Query(ge=-180, le=180),
+    end_lat: float = Query(ge=-90, le=90),
+    end_lon: float = Query(ge=-180, le=180),
+    layer: Literal["both", "ms", "osm"] = Query("both", description="Сеть дорог"),
+    session: AsyncSession = Depends(get_session),
+):
+    """Пешеходный маршрут между двумя точками.
+
+    Ответ — GeoJSON FeatureCollection с одной фичей-линией; метаданные:
+    length_m (метры), time_min (минуты пешком), snapped_m (насколько
+    кликнутые точки отстоят от сети) и warnings.
+    """
+    try:
+        result = await find_route(session, layer, start_lat, start_lon, end_lat, end_lon)
+    except RoutingNotReady as e:
+        raise HTTPException(503, str(e))
+    if result is None:
+        raise HTTPException(
+            404, "Маршрут не найден: точки не связаны пешеходной сетью"
+        )
+    return Response(
+        content=json.dumps(result, ensure_ascii=False, separators=(",", ":")),
+        media_type="application/geo+json",
+    )
+4. main.py — четыре правки
+Импорты:
+
+python
+from models import Base, RouteEdge, User, UserPoi
+from routers import auth, layers, poi, route
+from routing import RoutingNotReady, ensure_route_network
+В create_all добавить таблицу рёбер:
+
+python
+        await conn.run_sync(
+            Base.metadata.create_all,
+            tables=[User.__table__, UserPoi.__table__, RouteEdge.__table__],
+        )
+После основного блока startup — сборка графа в отдельной транзакции, чтобы ошибка pgRouting не откатила создание таблиц приложения:
+
+python
+    try:
+        async with engine.begin() as conn:
+            await ensure_route_network(conn)
+    except RoutingNotReady as e:
+        logger.warning("Маршрутизация отключена: %s", e)
+    except Exception:
+        logger.exception("Не удалось построить граф маршрутизации")
+И подключение роутера:
+
+python
+app.include_router(route.router)
+queries.py не трогаем — там логика POI-слоёв, маршрутизация живёт отдельно.
+
+5. static/index.html
+HTML — вставить в панель после кнопки btn_near:
+
+html
+<h4>Маршрут</h4>
+<select id="route_layer">
+<option value="both">Все сети</option>
+<option value="ms">Дороги (Microsoft)</option>
+<option value="osm">Дороги (OpenStreetMap)</option>
+</select>
+<button class="btn secondary" id="btn_route_a" style="margin-top:6px">Старт: кликните по карте</button>
+<button class="btn secondary" id="btn_route_b" style="margin-top:6px">Финиш: кликните по карте</button>
+<button class="btn" id="btn_route_go" style="margin-top:6px">Проложить маршрут</button>
+<button class="btn secondary" id="btn_route_clear">Сбросить</button>
+<div id="route_info" style="margin-top:6px; font-size:13px; color:var(--muted)"></div>
+JS — вставить в конец скрипта (перед «Сворачиванием панели»):
+
+js
+// ---------- Маршрут ----------
+const routePts = { a: null, b: null };
+const routeMarkers = { a: null, b: null };
+const routeColors = { a: '#16a34a', b: '#dc2626' };
+const routeBtns = {
+  a: document.getElementById('btn_route_a'),
+  b: document.getElementById('btn_route_b'),
+};
+let routeMode = null;   // какой маркер ждём: 'a' | 'b' | null
+let routeLayer = null;
+
+function setRoutePoint(kind, latlng) {
+  routePts[kind] = latlng;
+  if (routeMarkers[kind]) map.removeLayer(routeMarkers[kind]);
+  routeMarkers[kind] = L.circleMarker(latlng, {
+    radius: 7, color: routeColors[kind], fillColor: routeColors[kind],
+    fillOpacity: 0.9, weight: 2,
+  }).bindPopup(kind === 'a' ? 'Старт' : 'Финиш').addTo(map);
+  routeBtns[kind].textContent = (kind === 'a' ? 'Старт' : 'Финиш') + ': ' +
+    latlng.lat.toFixed(5) + ', ' + latlng.lng.toFixed(5);
+}
+
+for (const kind of ['a', 'b']) {
+  routeBtns[kind].addEventListener('click', () => {
+    pendingPoint = false; // гасим режим добавления точки, если он был активен
+    routeMode = routeMode === kind ? null : kind;
+    document.getElementById('map').style.cursor = routeMode ? 'crosshair' : '';
+  });
+}
+
+map.on('click', e => {
+  if (!routeMode) return;
+  setRoutePoint(routeMode, e.latlng);
+  routeMode = null;
+  document.getElementById('map').style.cursor = '';
+});
+
+async function buildRoute() {
+  if (!routePts.a || !routePts.b) { err('Укажите старт и финиш'); return; }
+  const layer = document.getElementById('route_layer').value;
+  const info = document.getElementById('route_info');
+  info.textContent = 'Считаем маршрут…';
+  const q = new URLSearchParams({
+    start_lat: routePts.a.lat, start_lon: routePts.a.lng,
+    end_lat: routePts.b.lat, end_lon: routePts.b.lng, layer,
+  });
+  const resp = await fetch('/api/route?' + q);
+  if (!resp.ok) {
+    info.textContent = '';
+    const e = await resp.json().catch(() => ({}));
+    err(e.detail || 'Маршрут не построен');
+    return;
+  }
+  const geojson = await resp.json();
+  if (routeLayer) map.removeLayer(routeLayer);
+  routeLayer = L.geoJSON(geojson, {
+    style: { color: '#2563eb', weight: 5, opacity: 0.75, lineCap: 'round' },
+  }).addTo(map);
+  map.fitBounds(routeLayer.getBounds().pad(0.15));
+  const warn = (geojson.snapped_m?.start > 300 || geojson.snapped_m?.end > 300)
+      ? ' (точка далеко от дороги)' : '';
+  info.textContent = `${(geojson.length_m / 1000).toFixed(2)} км · ` +
+      `~${Math.round(geojson.time_min)} мин пешком${warn}`;
+}
+
+document.getElementById('btn_route_go').addEventListener('click', buildRoute);
+
+document.getElementById('btn_route_clear').addEventListener('click', () => {
+  for (const k of ['a', 'b']) {
+    if (routeMarkers[k]) { map.removeLayer(routeMarkers[k]); routeMarkers[k] = null; }
+    routePts[k] = null;
+    routeBtns[k].textContent =
+      k === 'a' ? 'Старт: кликните по карте' : 'Финиш: кликните по карте';
+  }
+  routeMode = null;
+  document.getElementById('map').style.cursor = '';
+  if (routeLayer) { map.removeLayer(routeLayer); routeLayer = null; }
+  document.getElementById('route_info').textContent = '';
+});
+Как это работает и что проверить
+Сборка графа. При старте каждый MultiLineString из слоёв дорог дампится до отдельных LineString и попадает в route_edges с длиной в метрах (ST_Length(geom::geography)). pgRouting строит топологию: концы отрезков в допуске ~1 м склеиваются в общие вершины. Исходные таблицы остаются нетронутыми, граф — собственность приложения.
+Поиск пути. Кликнутые точки привязываются к ближайшей вершине (KNN по <->), затем pgr_dijkstra по неориентированному графу. Геометрия собирается из GeoJSON рёбер с починкой направления сегментов, плюс прямые «хвосты» от клика до дороги. Время — по средней скорости ~4.9 км/ч.
+Первый запуск соберёт граф за одну транзакцию: на области это может занять от десятков секунд до пары минут, последующие старты пропускают наполнение. Если это критично — перенесите вызов в asyncio.create_task после yield.
+Быстрая проверка без фронта: curl "http://localhost:8000/api/route?start_lat=54.7104&start_lon=20.4522&end_lat=54.7120&end_lon=20.4600&layer=osm".
+Подводные камни. 1) Если реальные имена таблиц отличаются (например, с подчёркиваниями) — правьте HIGHWAY_TABLES; 2) слои из Microsoft и OSM частично дублируют друг друга — при «обеих сетях» параллельные рёбра не мешают, Dijkstra сам выберет короче; 3) каждый запрос заново загружает граф в память pgRouting — на области это единицы секунд; если станет тесно, следующий шаг — материализованная топология или ограничение по bbox с проверкой связности.
+Если pgRouting поставить не выйдет — напишите, переделаю поиск пути на networkx в Python: граф кэшируется в памяти процесса, эндпоинт останется тем же.
+
+Я
+"pgrouting" "3.6.3" "pgRouting Extension"
+Алиса
+Отлично, pgRouting 3.6.3 на месте — значит, план целиком остаётся в силе, networkx не понадобится. Все вызовы из моего кода с этой версией совместимы: pgr_createTopology с параметром rows_where поддерживается давно, а pgr_dijkstra с directed := false — тем более.
+
+Пара практических замечаний перед запуском:
+
+Расширение само не включится в базу. CREATE EXTENSION IF NOT EXISTS pgrouting в коде сработает, но только если у пользователя app есть права суперпользователя либо расширение уже разрешено. Быстрая проверка вручную:
+
+sql
+CREATE EXTENSION IF NOT EXISTS pgrouting;
+SELECT pgr_version();
+Если упадёт с «permission denied» — выполните под суперпользователем один раз, дальше приложению хватит обычных прав.
+
+Что ещё стоит проверить до старта:
+
+Имена таблиц дорог. В routing.py реестр HIGHWAY_TABLES ожидает ровно highway-line-ms и highway-line-osm. Уточните фактические имена и схему:
+sql
+SELECT f_table_schema, f_table_name, f_geometry_column, type
+FROM geometry_columns
+WHERE f_table_name LIKE 'highway%';
+Если колонка геометрии называется не geom — ничего править не нужно, код находит её через geometry_columns. А вот если имена таблиц отличаются, поправьте значения в HIGHWAY_TABLES.
+
+Объём данных. Посмотрите число отрезков — от этого зависит время первой сборки графа:
+sql
+SELECT count(*) FROM "highway-line-osm";
+Калининградская область — это порядка сотен тысяч отрезков после дампа; первая сборка топологии может занять несколько минут. Лог при старте (routing: граф готов, рёбер: N) покажет, сколько получилось.
+
+Права на схему map_app1 у пользователя app: pgr_createTopology создаёт там таблицу вершин и добавляет колонки source/target к вашей же таблице route_edges — с владельцем этой таблицы проблем не будет.
+Дальше по шагам из предыдущего ответа: модель RouteEdge, файлы routing.py и routers/route.py, правки в main.py и фронтенд. Запускайте и смотрите лог — если на этапе топологии что-то пойдёт не так (например, пустая таблица вершин или «Geometry type does not match»), кидайте трейсбек, разберём.

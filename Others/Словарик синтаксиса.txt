@@ -1,0 +1,365 @@
+асшифровка синтаксиса по ходу разбора
+Разберём каждый нестандартный синтаксический приём, встречающийся в проекте, на примерах именно из этого кода. Организую по темам: сначала Python, потом JavaScript.
+
+1. Аннотации типов (Python)
+X: Y и -> Z — подсказки типов
+python
+SRID = 4326
+async def table_columns(session, model) -> set[str]:
+Часть -> set[str] означает: «функция вернёт множество строк». Это подсказка (type hint) — она не проверяется при запуске, а служит подсказкой человеку и редактору кода (автодополнение, поиск ошибок до запуска). Аналогично lat: float в сигнатурах читается как «параметр lat — это float».
+
+Mapped[int], Mapped[str | None] — типы колонок в ORM
+python
+fid: Mapped[int] = mapped_column(primary_key=True)
+name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+Mapped[int] — «в Python это целое число». Синтаксис str | None (появился в Python 3.10) читается как «либо строка, либо ничего» — то же самое, что устаревшая запись Optional[str]. Пара «str | None в типе + nullable=True в колонке» — двойное подтверждение одного факта: поле может быть пустым.
+
+Literal["other", "sight", ...] — «только эти значения»
+python
+POI_TYPES = Literal["other", "sight", "park", "museum"]
+Literal — тип-перечисление: «значение может быть только одной из этих строк». Всё остальное Pydantic отвергнет с ошибкой. Это строгое «белое множество», а не просто «какая-то строка».
+
+Коллекции в типах
+python
+_columns_cache: dict[type, set[str]] = {}
+BoundingBox = tuple[float, float, float, float]
+dict[type, set[str]] — словарь, где ключ — класс (модель), значение — множество строк;
+tuple[float, float, float, float] — кортеж ровно из четырёх чисел (не «сколько угодно», а именно четыре: minLon, minLat, maxLon, maxLat).
+Annotated[X, ...] — тип + доп. метаданные
+python
+LimitParam = Annotated[int, Query(ge=1, le=LIMIT_MAX, ...)]
+Annotated навешивает к типу дополнительную информацию — здесь правила валидации FastAPI («целое число, минимум 1, максимум 20000»). Смысл: однажды описали LimitParam и переиспользуем его в нескольких эндпоинтах, не повторяя Query(...) каждый раз.
+
+2. Асинхронность: async, await
+Это главная «магия» проекта, объясню на бытовой аналогии.
+
+Синхронный код — как человек, который варит кофе и стоит у плиты, глядя на чашку, пока она наливается. Руки заняты.
+
+Асинхронный код — нажал кнопку кофеварки и пошёл убирать стол, пока кофе льётся. Когда готово — вернулся.
+
+python
+async def get_session() -> AsyncSession:
+Слово async перед def объявляет корутину — функцию, которая умеет «приостанавливаться». Такие функции нельзя вызвать «наitionally» — их вызов возвращает объект-задачу, а не результат.
+
+python
+rows = (await session.execute(stmt)).all()
+await означает: «выполни эту асинхронную операцию; пока она ждёт ответа базы — отдай процессор другим запросам». Без await мы получили бы не строки, а «недоваренную» задачу. Правило: у async-функций перед каждым асинхронным вызовом стоит await.
+
+Почему это важно для проекта: пока один запрос ждёт ответ от PostgreSQL (десятки миллисекунд), сервер успевает обслужить десятки других запросов. Синхронный сервер на это время просто простаивал бы.
+
+3. Генераторы: yield и генераторные функции
+python
+async def get_session():
+    async with SessionMaker() as session:
+        try:
+            yield session
+        except Exception:
+            await session.rollback()
+            raise
+yield превращает функцию в генератор: она выдаёт значение «по частям», а не одним куском. В контексте FastAPI это значит:
+
+код до yield выполняется перед эндпоинтом (открылась сессия);
+yield session — «вот тебе сессия, работай»;
+код после yield выполняется после ответа пользователю (закрылась сессия, при ошибке — rollback).
+То есть FastAPI сам вставляет «до» и «после» вокруг каждого эндпоинта, который объявил Depends(get_session).
+
+Впрочем, yield встречается и в другом смысле — в lifespan из main.py:
+
+python
+    yield   # <- всё до этой строки = при старте, всё после = при остановке
+    await engine.dispose()
+Тот же приём «до/после», но для жизненного цикла всего приложения.
+
+4. Декораторы @...
+python
+@router.post("/register", status_code=201)
+async def register(data: UserCreate, ...):
+Декоратор — это «обёртка», которая модифицирует функцию. Читается так: «возьми функцию register и зарегистрируй её в роутере как обработчик POST-запроса на путь /api/auth/register». Сама функция при этом остаётся обычной — её имя можно даже вызвать напрямую из теста.
+
+Декораторы в проекте:
+
+Декоратор	Что делает
+@router.post("/login")	регистрирует обработчик POST по пути
+@router.get("/{layer}")	регистрирует обработчик GET с параметром в пути
+@app.exception_handler(Exception)	«вызывай меня при любой необработанной ошибке»
+@asynccontextmanager	превращает функцию с yield в менеджер контекста (для lifespan)
+asynccontextmanager — библиотечный декоратор из contextlib: он берёт функцию с yield внутри и делает из неё объект, пригодный для with-конструкций и передачи в FastAPI как lifespan.
+
+5. Конструкции with / async with
+python
+async with SessionMaker() as session:
+    ...
+async with engine.begin() as conn:
+    ...
+with — это «контекстный менеджер»: «возьми ресурс, поработай, обязательно верни его». Эквивалентно try/finally:
+
+python
+# то же самое без with:
+session = SessionMaker()
+try:
+    ...  # работа с сессией
+finally:
+    session.close()   # выполнится всегда, даже при ошибке
+Гарантия: resource закроется, даже если посреди блока вылетит исключение. async with — асинхронная версия того же.
+
+В engine.begin() есть бонус: соединение открывается в транзакции — все три SQL-операции внутри либо выполнятся все, либо откатятся все.
+
+6. Лямбды, распаковка, компременции
+lambda — функция-одна-строчка
+python
+options: { pointToLayer: (f, ll) => L.circleMarker(ll, pointStyle(f)), ... }
+Это уже JavaScript (двойная стрелка =>), но в Python аналогично: lambda f, ll: .... Лямбда — безымянная мини-функция «на лету», там, где заводить полноценный def громоздко.
+
+Распаковка и map
+python
+min_lon, min_lat, max_lon, max_lat = map(float, parts)
+Одной строкой: «примени float к каждому элементу списка parts и разложи результат по четырём переменным». Эквивалент четырёх присваиваний подряд.
+
+Списковое и множественное comprehension (конструкции-в-одну-строку)
+python
+cols = {r[0] for r in rows}
+Множественное comprehension: «собери множество первых элементов каждой строки». Фигурные скобки — множество, а не словарь (внутри нет двоеточия).
+
+python
+cats = [_col(tbl, c) for c in OSM_CATEGORY_COLUMNS if c in columns]
+Списковое: «для каждого имени колонки из OSM_CATEGORY_COLUMNS, если оно реально есть в таблице, возьми ссылку на колонку». Читается справа налево: перебор → фильтр → выражение.
+
+python
+features = [
+    {
+        "type": "Feature",
+        "id": r.fid,
+        ...
+    }
+    for r in rows
+]
+Тот же приём, но вместо плоского значения — целый словарь на каждую строку результата. Компактная замена цикла с append.
+
+python
+return [
+    {"id": r.fid, ..., "distance_m": round(r.distance_m)}
+    for r in rows
+]
+Тот же приём — в эндпоинте nearby: строки из базы превращаются в JSON-словари прямо в одной строке кода.
+
+7. Python: мелкие, но важные приёмы
+f-строки
+python
+f"{SCHEMA}.users.id"
+# результат: "map_app1.users.id"
+f перед строкой включает подстановку переменных в фигурных скобках. Используется для сборки имен колонок, SQL-фрагментов и логов.
+
+try / except ... raise
+python
+    except Exception:
+        await session.rollback()
+        raise
+raise без аргументов — «перебрось пойманную ошибку дальше». То есть: сначала откат (rollback), потом ошибка улетает выше — FastAPI покажет её пользователю как 500. Если бы raise забыли, ошибка «проглотилась» бы, и эндпоинт вернул бы пустой 200 вместо ошибки — классический баг.
+
+setattr и getattr — доступ к атрибутам по имени-строке
+python
+for field, value in fields.items():
+    setattr(obj, field, value)
+setattr(obj, "name", "Кафе") — то же, что obj.name = "Кафе", но имя поля задаётся строкой. Нужно, когда имена полей неизвестны на этапе написания кода (приходят из запроса). getattr(tbl, "name", None) — обратное: «достань атрибут по имени, а если его нет — верни None».
+
+hasattr, isinstance
+python
+name_expr = tbl.name if hasattr(tbl, "name") else None
+if isinstance(raw, str):
+    return json.loads(raw)
+hasattr(x, "name") — «у объекта есть поле name?»;
+isinstance(raw, str) — «raw — это строка?».
+Тритнарный оператор «значение если условие иначе значение»
+python
+return tbl.__table__.name if not alias else alias
+# и
+return json.loads(raw) if raw is not None else None
+Читается: «верни X, если условие, иначе Y». Однострочная замена if/else для выбора одного из двух значений.
+
+or как «значение по умолчанию»
+python
+type=poi.type or DEFAULT_POI_TYPE
+Хитрость Python: or возвращает первое непустое значение. Если poi.type равен None или пустой строке — берётся "other". Эквивалентно poi.type if poi.type else DEFAULT_POI_TYPE.
+
+Распаковка словаря **
+python
+const h = { 'Content-Type': 'application/json', ...extra };
+Это JS, но в Python то же самое пишется через **: {**defaults, **overrides} — «возьми словарь defaults и перезапиши в нём значения из overrides».
+
+.get() со значением по умолчанию
+python
+extra = _TABLE_EXPRS.get(model.__tablename__, {})
+cols = _columns_cache.get(model)
+dict.get(key, default) — «возьми по ключу, а если ключа нет — верни default (не бросай KeyError)». Здесь: нет таблицы в реестре исключений — значит, исключений нет, работаем по общим правилам (пустой словарь {}).
+
+Срезы, split, join
+python
+parts = raw.split(",")            # "37.6,55.7,37.8,55.8" → ["37.6", "55.7", ...]
+return [b.getWest(), b.getSouth(), ...].join(',')   # JS: массив → "37.6,55.7,..."
+split режет строку по разделителю, join склеивает список обратно в строку.
+
+dataclasses-подобное: model_dump
+python
+fields = data.model_dump(exclude_unset=True)
+Pydantic-метод: «преврати схему в обычный словарь». Флаг exclude_unset=True означает «только поля, которые клиент реально прислал», а не все поля схемы с их значениями по умолчанию. Это ключ к «частичному обновлению» в PATCH.
+
+8. SQLAlchemy: DSL вместо SQL
+SQLAlchemy — это по сути «язык в языке»: запросы пишутся цепочками вызовов.
+
+select(...).where(...).order_by(...).limit(...)
+python
+select(UserPoi.fid, UserPoi.name).where(UserPoi.type == "museum").order_by(UserPoi.fid).limit(100)
+Методы можно «доклеивать» друг к другу, потому что каждый возвращает тот же объект запроса. Результат — SQL:
+
+sql
+SELECT fid, name FROM user_pois WHERE type = 'museum' ORDER BY fid LIMIT 100
+Заметим == (двойное равенство) — это не сравнение в Python, а построение условия для SQL. Тот же смысл несёт User.email == data.email в auth.py.
+
+func.* — доступ к SQL-функциям по имени
+python
+func.ST_Distance(geom_geog, point_geog)
+func.coalesce(a, b)
+func.count()
+func — магический объект: всё, что после точки, превращается в вызов SQL-функции с таким именем. func.ST_Distance(a, b) → ST_DISTANCE(a, b) в SQL. Сюда же попадают все PostGIS-функции (ST_AsGeoJSON, ST_MakeEnvelope, ST_Centroid и т. д.).
+
+.op("&&") — нестандартные операторы
+python
+tbl.geom.op("&&")(envelope)
+&& в Python — не оператор. SQLAlchemy позволяет «сказать SQL» любую операцию через .op(...). Результат — geom && envelope (пересечение ограничивающих рамок в PostGIS).
+
+.label("...") — псевдоним колонки в результате
+python
+func.ST_Y(func.ST_Centroid(tbl.geom)).label("lat")
+label — «назови эту колонку в результате lat», чтобы потом достать её как r.lat в Python.
+
+subquery(), select(inner)
+python
+inner = stmt.distinct(tbl.fid).order_by(tbl.fid, distance_m.asc()).subquery()
+return select(inner).order_by(inner.c.distance_m.asc()).limit(limit)
+subquery() превращает запрос в «виртуальную таблицу», которую можно вложить в другой запрос. inner.c.distance_m — обращение к колонке этой внутренней таблицы. Это стандартный приём «двухступенчатого» SQL: сначала схлопнули дубли, потом отсортировали и обрезали.
+
+text(...) — голый SQL
+python
+await session.execute(
+    text(f"SELECT column_name FROM information_schema.columns WHERE {where}"),
+    params,
+)
+text() — «это чистый SQL-запрос, не строй его через ORM». Второй аргумент params — словарь подстановок: :schema и :name внутри запроса заменяются значениями из словаря безопасно (защита от SQL-инъекций). Именно поэтому {where} собирается из констант, а не из пользовательского ввода.
+
+session.scalar, session.execute, session.add, session.commit
+python
+exists = await session.scalar(select(User).where(...))  # «дай первую ячейку или None»
+rows = (await session.execute(stmt)).all()              # «дай все строки»
+session.add(obj)                                        # «положи объект в очередь на сохранение»
+await session.commit()                                  # «сохрани всё накопленное»
+Ключевой момент: add только помечает объект как «новый». Реальная запись в базу — на commit. До commit всё ещё можно «откатить».
+
+9. Pydantic: декларативные схемы
+python
+class POICreate(BaseModel):
+    name: str | None = Field(None, max_length=255)
+    type: POI_TYPES = "other"
+Читается как объявление полей с правилами:
+
+name — строка или None, максимум 255 символов, по умолчанию None;
+type — одна из категорий, по умолчанию "other".
+Field(...) — способ задать ограничения и описание конкретного поля. model_config = ConfigDict(from_attributes=True) — «настройки класса», здесь: разрешить собирать объект из атрибутов произвольного Python-объекта, а не только из словаря.
+
+10. FastAPI: Depends и HTTPException
+Depends(...) — внедрение зависимостей
+python
+async def add_poi(
+    poi: POICreate,
+    user: User = Depends(require_user),
+    session: AsyncSession = Depends(get_session),
+):
+Depends(X) — «перед тем как вызвать этот эндпоинт, сначала вызови X и передай его результат мне как параметр». FastAPI строит граф зависимостей: если require_user сама зависит от get_current_user, а та — от bearer и get_session, FastAPI разрулит всё автоматически и в правильном порядке. Это и есть механизм «аноним не дойдёт до тела функции».
+
+HTTPException(код, "сообщение")
+python
+raise HTTPException(409, "Пользователь с таким email уже есть")
+Не обычный raise, а «верни пользователю HTTP-ответ с этим кодом и текстом». 409 — конфликт, 401 — не авторизован, 404 — не найдено, 400 — некорректный запрос.
+
+Query(ge=..., le=...) — валидация URL-параметров
+python
+lat: float = Query(ge=-90, le=90),
+Схема валидации для параметров из URL: float, от −90 до 90. Нарушение — FastAPI сам вернёт 422, до кода эндпоинта дело не дойдёт.
+
+alias в Query
+python
+poi_type: str | None = Query(None, alias="type"),
+В URL параметр называется type, в Python — poi_type. alias — «переименование на границе»: пользователь видит ?type=museum, код работает с poi_type.
+
+11. JavaScript: короткий словарь
+Стрелочные функции =>
+js
+const getToken = () => localStorage.getItem('token') || '';
+const err = m => toast(m, 'err');
+То же, что в Python lambda: безымянная функция. () => ... — без аргументов, m => ... — с одним.
+
+Опциональная цепочка ?. и нулевое слияние ??
+js
+const c = COLORS[f.properties?.type] || COLORS.other;
+const count = geojson.features?.length ?? 0;
+f.properties?.type — «если properties есть, достань type; если нет — верни undefined» (не падает с ошибкой).
+?? — «если слева null/undefined, возьми справа». Отличие от ||: || среагировал бы и на 0/''/false, а ?? — только на пустоту.
+Шаблонные строки с backtick
+js
+const url = `/api/layers/${layerKey}/nearby`;
+Обратные кавычки (backtick) — «интерполяция»: ${...} подставляет значение переменной внутрь строки. Аналог f-строки в Python.
+
+Spread ...
+js
+const h = { 'Content-Type': 'application/json', ...extra };
+out.push({...f, geometry: {type: 'Point', coordinates: c}});
+Три точки «распыляют» объект в другой: первый пример — «скопируй extra в h» (перезапись значений, если ключи совпадают); второй — «возьми копию f, но замени в ней geometry». Это создаёт новый объект, не меняя исходный — важно, когда один объект используется в нескольких местах.
+
+async/await в JS — то же самое, что в Python
+js
+const resp = await fetch(url, { headers: authHeaders() });
+Идентичный по смыслу синтаксис: «подожди результат, не блокируя страницу». Слово async перед функцией, в которой есть await.
+
+DOM: getElementById, addEventListener, classList
+js
+document.getElementById('btn_near').addEventListener('click', searchNearby);
+document.getElementById('edit_modal').classList.add('open');
+document.getElementById(...) — «найди элемент по id на странице»;
+addEventListener('click', fn) — «когда случится клик, вызови fn»;
+classList.add('open') — «добавь CSS-класс open» (модалка открывается именно этим: в CSS .modal-backdrop.open { display: flex; }).
+setTimeout и clearTimeout
+js
+clearTimeout(reloadTimer);
+reloadTimer = setTimeout(() => { ... }, 500);
+setTimeout(fn, ms) — «вызови fn через ms миллисекунд». clearTimeout отменяет запланированное. Пара вместе = «троттлинг»: сколько бы событий ни случилось подряд, сработает только последний отложенный вызов.
+
+12. PostGIS-функции: мини-глоссарий
+Раз мы упоминаем их по ходу — соберу в таблицу с человеческим смыслом:
+
+Функция	Что делает «по-человечески»
+ST_MakePoint(lon, lat)	собрать точку из двух чисел (долгота — первая!)
+ST_SetSRID(geom, 4326)	«подписать» геометрию системой координат
+ST_Multi(geom)	завернуть точку в MULTIPOINT
+ST_Centroid(geom)	центр тяжести фигуры (для MULTIPOINT — усреднённая точка)
+ST_X / ST_Y	достать долготу / широту точки
+ST_PointOnSurface(geom)	гарантированная точка внутри фигуры
+ST_AsGeoJSON(geom, 6)	превратить геометрию в текст GeoJSON (6 знаков)
+ST_MakeEnvelope(...)	построить прямоугольник из 4 чисел
+ST_DWithin(a, b, r)	«расстояние между a и b меньше r» (в метрах для geography)
+ST_Distance(a, b)	точное расстояние в метрах
+to_jsonb(t) - 'geom' - 'fid'	вся строка как JSON минус указанные поля
+Как это всё читается вместе
+Финальный «перевод» одной строки из кода на человеческий язык, чтобы увидеть, как слои синтаксиса складываются:
+
+python
+await session.execute(text("SELECT ... WHERE table_schema = :schema"), params)
+«Асинхронно выполни по сессии голый SQL-запрос, подставив в него безопасные параметры из словаря; пока база думает — займись другими запросами».
+
+python
+obj = UserPoi(..., geom=ST_Multi(ST_SetSRID(ST_MakePoint(lon, lat), 4326)))
+«Создай Python-объект, в поле геометрии которого записано SQL-выражение: сделай точку, подпиши ей WGS 84, оберни в MULTIPOINT».
+
+python
+user: User = Depends(require_user)
+«Перед вызовом этой функции сначала проверь JWT и достань пользователя; если не авторизован — верни 401, не доходя до меня».
+
+Если хотите, следующим логичным шагом можно собрать «словарь терминов» проекта (география: SRID, bbox, GeoJSON, MultiPoint; бэкенд: ORM, dependency, middleware) — это закроет последние «чёрные ящики» для чтения кода без мата.

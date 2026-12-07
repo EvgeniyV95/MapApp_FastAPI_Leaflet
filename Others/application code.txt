@@ -1,0 +1,1801 @@
+1. /database.py:
+
+"""Подключение к PostgreSQL: движок, пул соединений, фабрика сессий.
+
+Центральная точка доступа к БД для всего приложения. Данные для подключения
+берутся из переменной окружения DATABASE_URL, fallback — локальная dev-база.
+"""
+
+import os
+
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+#: Имя схемы БД, в которой живут все таблицы проекта.
+SCHEMA = "map_app1"
+
+#: Строка подключения (асинхронный драйвер asyncpg).
+DB_DSN = os.getenv(
+    "DATABASE_URL",
+    "postgresql+asyncpg://app:app@localhost:5432/map_app",
+)
+
+#: Единственный на процесс асинхронный движок с пулом соединений.
+engine = create_async_engine(DB_DSN, echo=False, pool_size=5, max_overflow=10)
+
+#: Фабрика сессий. expire_on_commit=False обязателен для async: без него
+#: обращение к атрибутам ORM-объекта после commit вызвало бы скрытый
+#: синхронный I/O и ошибку MissingGreenlet.
+SessionMaker = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+
+
+async def get_session() -> AsyncSession:
+    """Dependency FastAPI: отдаёт сессию БД на время одного запроса.
+
+    Сессия открывается до yield и закрывается после ответа; при исключении
+    в эндпоинте транзакция откатывается, чтобы незавершённые изменения
+    не «висели» в открытом соединении.
+
+    Yields:
+        AsyncSession: активная сессия SQLAlchemy для запроса.
+    """
+    async with SessionMaker() as session:
+        try:
+            yield session
+        except Exception:
+            await session.rollback()
+            raise
+
+
+2. /models.py:
+
+"""ORM-модели проекта: справочники POI, пользователи, свои точки.
+
+Все таблицы живут в схеме map_app1. Геометрия — PostGIS-типы в SRID 4326
+(WGS 84). Справочные таблицы _poi_* только читаются приложением — их
+структура и данные формируются внешним импортом.
+"""
+
+from datetime import datetime
+
+from geoalchemy2 import Geometry
+from sqlalchemy import ForeignKey, String, func
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from database import SCHEMA
+
+
+class Base(DeclarativeBase):
+    """Общий базовый класс всех ORM-моделей; держит реестр таблиц (metadata)."""
+
+    pass
+
+
+class SpatialMixin:
+    """Миксин гео-таблиц: первичный ключ fid.
+
+    Геометрия объявляется в самой модели, потому что тип различается
+    (MULTIPOINT у точечных слоёв, MULTIPOLYGON у площадных).
+    """
+
+    fid: Mapped[int] = mapped_column(primary_key=True)
+
+
+class PoiFsqPoint(Base, SpatialMixin):
+    """POI из Foursquare. Справочник, только чтение.
+
+    Колонки (категории, адреса и т.п.) формируются внешним импортом.
+    В таблице нет колонки type: атрибут type мапится на основную
+    категорию точки из колонки cat_name.
+    """
+
+    __tablename__ = "_poi_fsq_point"      # было: "_poi-fsq-point"
+    __table_args__ = {"schema": SCHEMA}
+
+    geom = mapped_column(Geometry("MULTIPOINT", srid=4326))
+    name = mapped_column(String, nullable=True)
+    type = mapped_column("cat_name", String, nullable=True)
+
+
+class PoiOsmPoint(Base, SpatialMixin):
+    """POI из OpenStreetMap: точечные объекты (кафе, музеи и т.д.)."""
+
+    __tablename__ = "_poi_osm_point"      # было: "_poi-osm-point"
+    __table_args__ = {"schema": SCHEMA}
+
+    geom = mapped_column(Geometry("MULTIPOINT", srid=4326))
+    name = mapped_column(String, nullable=True)
+    type = mapped_column(String(50), nullable=True)
+
+
+class PoiOsmPolygon(Base, SpatialMixin):
+    """POI из OpenStreetMap: площадные объекты (контуры зданий, парков)."""
+
+    __tablename__ = "_poi_osm_polygon"    # было: "_poi-osm-point"
+    __table_args__ = {"schema": SCHEMA}
+
+    geom = mapped_column(Geometry("MULTIPOLYGON", srid=4326))
+    name = mapped_column(String, nullable=True)
+    type = mapped_column(String(50), nullable=True)
+
+
+class User(Base):
+    """Пользователь приложения. Пароль хранится только в виде bcrypt-хэша."""
+
+    __tablename__ = "users"
+    __table_args__ = {"schema": SCHEMA}
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(255), unique=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class UserPoi(Base):
+    """Пользовательская точка на карте.
+
+    owner_id nullable: точки, созданные до появления авторизации,
+    остаются «ничьими» — видны всем, но не редактируются никем.
+    """
+
+    __tablename__ = "user_pois"
+    __table_args__ = {"schema": SCHEMA}
+
+    fid: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    type: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    owner_id: Mapped[int | None] = mapped_column(
+        ForeignKey(f"{SCHEMA}.users.id"), nullable=True
+    )
+    geom = mapped_column(Geometry("MULTIPOINT", srid=4326))
+
+
+
+3. /queries.py:
+
+"""Радиальный поиск по слоям справочников POI.
+
+Тип объекта строится по фактическим колонкам таблицы (information_schema):
+у OSM-таблиц колонки type нет, категория собирается из тегов
+(amenity, leisure, tourism...), у Foursquare — из cat_name,
+у Overture — из basic_cat (запасной вариант categories->>'primary').
+
+Схему таблиц берём из модели, если она задана явно; иначе ищем по имени
+таблицы без фильтра по схеме — current_schema() соединения может
+указывать не туда, где реально живут таблицы (search_path).
+
+Для таблиц с нестандартной схемой (нет колонки name или type) работает
+реестр _TABLE_EXPRS: nearby_stmt берёт из него выражения имени и типа,
+а флаг dedup_fid — для таблиц «одна строка — одна категория»:
+их строки схлопываются через DISTINCT ON (fid).
+"""
+
+import logging
+
+from geoalchemy2 import Geography
+from sqlalchemy import cast, func, inspect as sa_inspect, literal_column, select, text
+from sqlalchemy.orm import aliased
+
+logger = logging.getLogger(__name__)
+
+#: Система координат WGS 84 (GPS).
+SRID = 4326
+
+#: OSM-колонки-категории: первая непустая считается типом объекта.
+OSM_CATEGORY_COLUMNS = ("amenity", "leisure", "tourism", "shop", "office", "man_made")
+
+#: Кэш фактических колонок таблиц — заполняется один раз за жизнь процесса.
+_columns_cache: dict[type, set[str]] = {}
+
+
+async def table_columns(session, model) -> set[str]:
+    """Фактический набор колонок таблицы из information_schema, с кэшем.
+
+    ORM-модель может отображать атрибуты на колонки, которых в БД нет
+    (как type у PoiOsmPoint) — опираемся на реальную схему, а не на маппинг.
+    """
+    cols = _columns_cache.get(model)
+    if cols is None:
+        if model.__table__.schema:
+            where = "table_schema = :schema AND table_name = :name"
+            params = {"schema": model.__table__.schema, "name": model.__tablename__}
+        else:
+            where = "table_name = :name"
+            params = {"name": model.__tablename__}
+        rows = await session.execute(
+            text(f"SELECT column_name FROM information_schema.columns WHERE {where}"),
+            params,
+        )
+        cols = {r[0] for r in rows}
+        if not cols:
+            logger.warning(
+                "table_columns: для таблицы %r (schema=%r) колонки не найдены — "
+                "тип объекта будет заменён на имя",
+                model.__tablename__, model.__table__.schema,
+            )
+        else:
+            logger.info("table_columns: %s → %s", model.__tablename__, sorted(cols))
+        _columns_cache[model] = cols
+    return cols
+
+
+def _table_ref(tbl) -> str:
+    """Имя таблицы в SQL с учётом алиаса: у aliased(model, name='t')
+    это 't', у обычного класса — имя таблицы.
+
+    getattr(tbl, 'name') не подходит: на алиасе он вернёт
+    инструментированный атрибут модели name (repr вида
+    aliased(PoiOsmPoint).name), а не строку 't'.
+    """
+    info = sa_inspect(tbl)
+    alias = getattr(info, "name", None)
+    if not alias or alias == tbl.__table__.name:
+        return tbl.__table__.name
+    return alias
+
+
+def _col(tbl, name: str):
+    """Ссылка на колонку таблицы: из маппинга, а если модель её не
+    объявляет — как SQL-фрагмент с алиасом таблицы (t.<колонка>)."""
+    try:
+        return tbl.__table__.c[name]
+    except KeyError:
+        return literal_column(f"{_table_ref(tbl)}.{name}")
+
+
+def type_expr(tbl, columns: set[str]):
+    """Выражение «типа объекта» с учётом реальных колонок таблицы.
+
+    Приоритет: колонка type → cat_name (Foursquare) → первая непустая
+    из OSM-категорий → osm_type (node/way). None, если не вычислим.
+    """
+    if "type" in columns:
+        return _col(tbl, "type")
+    if "cat_name" in columns:
+        return _col(tbl, "cat_name")
+    cats = [_col(tbl, c) for c in OSM_CATEGORY_COLUMNS if c in columns]
+    if cats:
+        return func.coalesce(*cats)
+    if "osm_type" in columns:
+        return _col(tbl, "osm_type")
+    return None
+
+
+def _overture_type(tbl):
+    """Тип объекта Overture: basic_cat, а если пуст — categories->>'primary'.
+
+    categories — JSONB вида {"primary": "...", "alternate": [...]},
+    так что «primary» достаём оператором ->>.
+    """
+    ref = _table_ref(tbl)
+    return func.coalesce(
+        _col(tbl, "basic_cat"),
+        literal_column(f"{ref}.categories->>'primary'"),
+    )
+
+
+def _overture_name(tbl):
+    """Имя объекта Overture: names_pri — простая текстовая колонка
+    с primary-именем; запасной вариант — brand."""
+    return func.coalesce(_col(tbl, "names_pri"), _col(tbl, "brand"), "—")
+
+
+#: Реестр таблиц с нестандартной схемой: выражения имени и типа,
+#: которые nearby_stmt использует вместо общих type_expr/tbl.name,
+#: а также флаг dedup_fid для таблиц «одна строка — одна категория»
+#: (Foursquare хранит по строке на каждую категорию места).
+_TABLE_EXPRS: dict[str, dict] = {
+    "_poi_overture_point": {"type": _overture_type, "name": _overture_name},
+    "_poi_fsq_point": {"dedup_fid": True},
+}
+
+
+async def nearby_stmt(session, model, lat: float, lon: float,
+                      radius_m: float, limit: int):
+    """Строит запрос радиального поиска по слою справочника.
+
+    Радиус в метрах: геометрия приводится к geography, где ST_Distance
+    и ST_DWithin считают в метрах на референц-эллипсоиде WGS 84.
+    Приведение делается без geometry_type: геометрии в таблицах
+    могут быть и POINT, и MULTIPOINT, а фиксированный тип в cast
+    вызывает у PostgreSQL «Geometry type does not match column type».
+    Координаты берём через ST_Centroid: ST_Y/ST_X напрямую принимают
+    только POINT и падают на MULTIPOINT с ошибкой
+    «Argument to ST_Y() must have type POINT».
+
+    Для таблиц с флагом dedup_fid строки одного объекта схлопываются
+    через DISTINCT ON (fid): остаётся ближайшая к точке строка каждого
+    объекта, финальная сортировка по расстоянию — в подзапросе.
+
+    Имя и тип всегда оборачиваются в coalesce(..., '—'), чтобы в ответ
+    не попадали NULL.
+    """
+    columns = await table_columns(session, model)
+    tbl = aliased(model, name="t")
+
+    point = func.ST_SetSRID(func.ST_MakePoint(lon, lat), SRID)
+    geom_geog = cast(tbl.geom, Geography())
+    point_geog = cast(point, Geography())
+
+    distance_m = func.ST_Distance(geom_geog, point_geog).label("distance_m")
+
+    extra = _TABLE_EXPRS.get(model.__tablename__, {})
+    if "type" in extra:
+        t_expr = extra["type"](tbl)
+    else:
+        t_expr = type_expr(tbl, columns)
+
+    if "name" in extra:
+        name_expr = extra["name"](tbl)
+    else:
+        name_expr = tbl.name if hasattr(tbl, "name") else None
+
+    if t_expr is None:
+        t_expr = func.coalesce(name_expr, "—") if name_expr is not None else literal_column("'—'")
+
+    if name_expr is None:
+        name_expr = literal_column("'—'")
+
+    stmt = (
+        select(
+            tbl.fid,
+            func.ST_Y(func.ST_Centroid(tbl.geom)).label("lat"),
+            func.ST_X(func.ST_Centroid(tbl.geom)).label("lon"),
+            func.coalesce(name_expr, "—").label("name"),
+            func.coalesce(t_expr, "—").label("type"),
+            distance_m,
+        )
+        .where(func.ST_DWithin(geom_geog, point_geog, radius_m))
+    )
+
+    if "dedup_fid" in extra:
+        # DISTINCT ON требует, чтобы сортировка начиналась с fid:
+        # выбираем ближайшую к точке строку каждого объекта.
+        inner = stmt.distinct(tbl.fid).order_by(tbl.fid, distance_m.asc()).subquery()
+        return select(inner).order_by(inner.c.distance_m.asc()).limit(limit)
+
+    return stmt.order_by(distance_m.asc()).limit(limit)
+
+
+
+
+
+
+
+4. /schemas.py:
+
+"""Pydantic-схемы: контракт входа и выхода API.
+
+Классы описывают тела запросов и формы ответов; валидация типов,
+диапазонов координат и длин строк выполняется до входа в эндпоинт.
+"""
+
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+#: Допустимые категории точек; согласованы с <select> на фронтенде.
+POI_TYPES = Literal["other", "sight", "park", "museum"]
+
+
+class POICreate(BaseModel):
+    """Тело POST /api/pois: создание точки."""
+
+    name: str | None = Field(None, max_length=255)
+    type: POI_TYPES = "other"
+    lat: float = Field(ge=-90, le=90, description="Широта")
+    lon: float = Field(ge=-180, le=180, description="Долгота")
+
+
+class POIUpdate(BaseModel):
+    """Тело PATCH /api/pois/{fid}: частичное обновление.
+
+    Клиент присылает только изменяемые поля. lat и lon меняются парой —
+    проверка парности делается в эндпоинте.
+    """
+
+    name: str | None = Field(None, max_length=255)
+    type: POI_TYPES | None = None
+    lat: float | None = Field(None, ge=-90, le=90)
+    lon: float | None = Field(None, ge=-180, le=180)
+
+
+class POIOut(BaseModel):
+    """Точка в ответе API. name может быть null, если не задан."""
+
+    id: int
+    lat: float
+    lon: float
+    name: str | None
+    type: str | None = "other"
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class POIListOut(BaseModel):
+    """Обёртка списка точек: массив + фактическое число записей страницы."""
+
+    items: list[POIOut]
+    count: int
+
+
+class UserCreate(BaseModel):
+    """Тело /api/auth/register и /api/auth/login."""
+
+    email: str = Field(max_length=255)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class TokenOut(BaseModel):
+    """Ответ /api/auth/login: JWT-токен доступа."""
+
+    access_token: str
+    token_type: str = "bearer"
+
+
+5. /security.py:
+
+"""Криптографические примитивы: хэширование паролей и JWT-токены.
+
+Пароли — bcrypt напрямую (без passlib: библиотека не обновляется с 2020
+года и несовместима с bcrypt 4.1+). Токены — HS256 с TTL 12 часов.
+"""
+
+import os
+from datetime import datetime, timedelta, timezone
+
+import bcrypt
+import jwt
+from dotenv import load_dotenv
+
+# Читает .env из корня проекта (то место, откуда запускается main.py).
+# Вызов до чтения SECRET_KEY — иначе фолбэк сработает раньше, чем файл.
+load_dotenv()
+
+#: Секрет для подписи токенов. В продакшене задаётся только через окружение;
+#: dev-фолбэк годится исключительно для локальной разработки.
+SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-change-me")
+ALGORITHM = "HS256"
+TOKEN_TTL = timedelta(hours=12)
+
+
+def hash_password(password: str) -> str:
+    """Вычисляет bcrypt-хэш пароля для хранения в БД."""
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+
+
+def verify_password(password: str, password_hash: str) -> bool:
+    """Проверяет пароль против сохранённого bcrypt-хэша."""
+    return bcrypt.checkpw(password.encode(), password_hash.encode())
+
+
+def create_token(user_id: int) -> str:
+    """Создаёт JWT доступа для пользователя со сроком жизни TOKEN_TTL.
+
+    Args:
+        user_id: Идентификатор пользователя, кладётся в claim sub.
+
+    Returns:
+        Подписанный JWT-токен строкой.
+    """
+    payload = {"sub": str(user_id), "exp": datetime.now(timezone.utc) + TOKEN_TTL}
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def decode_token(token: str) -> int:
+    """Разбирает и проверяет JWT, возвращает id пользователя.
+
+    Бросает jwt.InvalidTokenError при неверной подписи или истёкшем
+    сроке — вызывающий код обязан это перехватить.
+    """
+    payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+    return int(payload["sub"])
+
+
+6. /routers/__init__.py:
+"""Пакет роутеров: auth, poi, layers."""
+
+
+7. /routers/auth.py:
+
+"""Аутентификация: регистрация, вход и зависимости авторизации.
+
+Чтение API остаётся публичным; зависимости get_current_user (мягкая)
+и require_user (обязательная) используются мутациями.
+"""
+
+import logging
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from database import get_session
+from models import User
+from schemas import TokenOut, UserCreate
+from security import create_token, decode_token, hash_password, verify_password
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/auth", tags=["Auth"])
+
+#: Схема Bearer с auto_error=False, чтобы отсутствие заголовка означало
+#: «аноним», а не ошибку 403 — так работает мягкая зависимость.
+bearer = HTTPBearer(auto_error=False)
+
+
+@router.post("/register", status_code=201)
+async def register(data: UserCreate, session: AsyncSession = Depends(get_session)):
+    """Регистрация нового пользователя.
+
+    Создаёт запись с bcrypt-хэшем пароля. При повторном email — 409.
+    Возвращает id и email созданного пользователя.
+    """
+    exists = await session.scalar(select(User).where(User.email == data.email))
+    if exists:
+        logger.warning("Регистрация отклонена: email уже занят (%s)", data.email)
+        raise HTTPException(409, "Пользователь с таким email уже есть")
+    user = User(email=data.email, password_hash=hash_password(data.password))
+    session.add(user)
+    await session.commit()
+    await session.refresh(user)
+    logger.info("Зарегистрирован пользователь id=%d (%s)", user.id, user.email)
+    return {"id": user.id, "email": user.email}
+
+
+@router.post("/login", response_model=TokenOut)
+async def login(data: UserCreate, session: AsyncSession = Depends(get_session)):
+    """Вход: сверяет пароль с bcrypt-хэшем и выдаёт JWT.
+
+    Неверный email или пароль — одинаковый ответ 401, чтобы не раскрывать,
+    существует ли аккаунт.
+    """
+    user = await session.scalar(select(User).where(User.email == data.email))
+    if user is None:
+        logger.warning("Логин: неизвестный email (%s)", data.email)
+        raise HTTPException(401, "Неверный email или пароль")
+    if not verify_password(data.password, user.password_hash):
+        logger.warning("Логин: неверный пароль для %s (user_id=%d)", user.email, user.id)
+        raise HTTPException(401, "Неверный email или пароль")
+    logger.info("Успешный логин user_id=%d (%s)", user.id, user.email)
+    return TokenOut(access_token=create_token(user.id))
+
+
+async def get_current_user(
+    cred: HTTPAuthorizationCredentials | None = Depends(bearer),
+    session: AsyncSession = Depends(get_session),
+) -> User | None:
+    """Мягкая зависимость: пользователь из токена или None для анонима.
+
+    Используется публичными эндпоинтами, где авторизация опциональна.
+    Недействительный или просроченный токен — 401 (клиент явно прислал
+    заголовок, но он не принят).
+    """
+    if cred is None:
+        return None
+    try:
+        user_id = decode_token(cred.credentials)
+    except Exception:
+        logger.warning("Отклонён недействительный токен")
+        raise HTTPException(401, "Недействительный токен")
+    return await session.get(User, user_id)
+
+
+async def require_user(user: User | None = Depends(get_current_user)) -> User:
+    """Обязательная зависимость для мутаций: аноним получает 401."""
+    if user is None:
+        raise HTTPException(401, "Требуется авторизация")
+    return user
+
+
+8. /routers/layers.py:
+
+"""Геослои справочников POI: GeoJSON-отдача и радиальный поиск.
+
+Один универсальный эндпоинт обслуживает три таблицы через словарь LAYERS —
+добавление нового слоя не требует правки кода эндпоинтов. Хелперы схемы
+и типа объектов живут в queries.py — едином источнике для слоёв и поиска.
+"""
+
+import json
+import logging
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
+
+from database import get_session
+from models import PoiFsqPoint, PoiOsmPoint, PoiOsmPolygon
+from queries import nearby_stmt, table_columns, type_expr
+
+logger = logging.getLogger(__name__)
+
+#: Система координат WGS 84 (GPS).
+SRID = 4326
+LIMIT_DEFAULT = 2000
+LIMIT_MAX = 20000
+
+#: Общая валидация лимита для эндпоинтов слоя. Дефолт задаётся через `=`
+#: в эндпоинте: FastAPI запрещает дефолт внутри Annotated[...] Query(...).
+LimitParam = Annotated[int, Query(ge=1, le=LIMIT_MAX, description="Максимум объектов в ответе")]
+
+router = APIRouter(prefix="/api/layers", tags=["Layers"])
+
+#: Реестр «имя слоя из URL → ORM-модель». Ключи совпадают с именами таблиц.
+LAYERS: dict[str, type] = {
+    "poi_fsq_point": PoiFsqPoint,
+    "poi_osm_point": PoiOsmPoint,
+    "poi_osm_polygon": PoiOsmPolygon,
+}
+
+BoundingBox = tuple[float, float, float, float]
+
+
+def parse_bbox(raw: str) -> BoundingBox:
+    """Разбирает и валидирует строку bbox: minLon,minLat,maxLon,maxLat."""
+    parts = raw.split(",")
+    if len(parts) != 4:
+        raise HTTPException(400, "bbox должен содержать ровно 4 значения: minLon,minLat,maxLon,maxLat")
+    try:
+        min_lon, min_lat, max_lon, max_lat = map(float, parts)
+    except ValueError:
+        raise HTTPException(400, "bbox: все 4 значения должны быть числами")
+
+    if not (-180 <= min_lon <= 180 and -180 <= max_lon <= 180):
+        raise HTTPException(400, "bbox: долгота должна быть в диапазоне [-180, 180]")
+    if not (-90 <= min_lat <= 90 and -90 <= max_lat <= 90):
+        raise HTTPException(400, "bbox: широта должна быть в диапазоне [-90, 90]")
+    if min_lon > max_lon or min_lat > max_lat:
+        raise HTTPException(400, "bbox: min-координаты должны быть не больше max-координат")
+
+    return min_lon, min_lat, max_lon, max_lat
+
+
+def _properties_expr(tbl, columns: set[str]):
+    """SQL-выражение свойств фичи: name + type (если тип вычислим)."""
+    t_expr = type_expr(tbl, columns)
+    if t_expr is None:
+        return func.jsonb_build_object("name", tbl.name)
+    return func.jsonb_build_object("name", tbl.name, "type", t_expr)
+
+
+def _as_geometry(raw: str | None) -> dict | None:
+    """Разбирает текст GeoJSON в объект; NULL-геометрия → None.
+
+    GeoJSON-спека допускает "geometry": null, и Leaflet корректно
+    пропускает такие фичи. Прямой json.loads(None) бросил бы TypeError
+    и обнулил весь слой ответом 500 из-за одного ряда.
+    """
+    return json.loads(raw) if raw is not None else None
+
+
+def _as_props(raw) -> dict:
+    """Возвращает JSON-объект properties независимо от способа материализации.
+
+    Колонка jsonb без явного приведения типа приходит из asyncpg строкой,
+    поэтому перед сериализацией в ответ её нужно распарсить. Если драйвер
+    уже вернул dict — оставляем как есть; None → пустой объект.
+    """
+    if isinstance(raw, str):
+        return json.loads(raw)
+    return raw if isinstance(raw, dict) else {}
+
+
+def build_feature_collection(rows, limit: int) -> dict:
+    """Собирает GeoJSON FeatureCollection с метаданными count и truncated."""
+    features = [
+        {
+            "type": "Feature",
+            "id": r.fid,
+            "geometry": _as_geometry(r.geometry),
+            "properties": _as_props(r.properties),
+        }
+        for r in rows
+    ]
+    return {
+        "type": "FeatureCollection",
+        "features": features,
+        "count": len(features),
+        "truncated": len(features) >= limit,
+    }
+
+
+@router.get("/{layer}")
+async def get_layer_geojson(
+    layer: str,
+    bbox: Annotated[str | None, Query(description="minLon,minLat,maxLon,maxLat")] = None,
+    limit: LimitParam = LIMIT_DEFAULT,
+    session: AsyncSession = Depends(get_session),
+):
+    """Отдаёт слой справочника как GeoJSON FeatureCollection.
+
+    Фильтр по bbox — оператор && (пересечение bounding box'ов): грубая,
+    но индексируемая фильтрация. Неизвестный слой — 404.
+
+    Свойства собираются явно (name, type) с опорой на фактические
+    колонки БД: у OSM-таблиц тип выводится из категорийных тегов
+    (amenity, leisure, tourism...), у Foursquare — из cat_name.
+    """
+    model = LAYERS.get(layer)
+    if model is None:
+        raise HTTPException(404, f"Слой '{layer}' не найден")
+
+    columns = await table_columns(session, model)
+    tbl = aliased(model, name="t")
+
+    stmt = (
+        select(
+            tbl.fid,
+            func.ST_AsGeoJSON(tbl.geom, 6).label("geometry"),
+            _properties_expr(tbl, columns).label("properties"),
+        )
+        .limit(limit)
+    )
+
+    if bbox:
+        min_lon, min_lat, max_lon, max_lat = parse_bbox(bbox)
+        envelope = func.ST_MakeEnvelope(min_lon, min_lat, max_lon, max_lat, SRID)
+        stmt = stmt.where(tbl.geom.op("&&")(envelope))
+
+    rows = (await session.execute(stmt)).all()
+
+    if not rows and bbox:
+        # Оператор && не проверяет SRID и молча не находит пересечений,
+        # если геометрия в БД лежит не в 4326 (например, 0 или 3857).
+        # Отдельно проверяется запросом: SELECT DISTINCT ST_SRID(geom) ...
+        logger.info("Слой %s: 0 объектов в bbox=%s — проверьте SRID данных", layer, bbox)
+
+    body = build_feature_collection(rows, limit)
+    return Response(
+        content=json.dumps(body, ensure_ascii=False, separators=(",", ":")),
+        media_type="application/geo+json",
+    )
+
+
+@router.get("/{layer}/nearby")
+async def get_layer_nearby(
+    layer: str,
+    lat: float = Query(ge=-90, le=90),
+    lon: float = Query(ge=-180, le=180),
+    radius_m: float = Query(500, gt=0, le=50000),
+    limit: LimitParam = LIMIT_DEFAULT,
+    session: AsyncSession = Depends(get_session),
+):
+    """Радиальный поиск по слою справочника.
+
+    Пример: /api/layers/poi_fsq_point/nearby?lat=55.75&lon=37.62&radius_m=1000
+    """
+    model = LAYERS.get(layer)
+    if model is None:
+        raise HTTPException(404, f"Слой '{layer}' не найден")
+
+    stmt = await nearby_stmt(session, model, lat, lon, radius_m, limit)
+    rows = (await session.execute(stmt)).all()
+    return [
+        {"id": r.fid, "lat": r.lat, "lon": r.lon,
+         "name": r.name, "type": r.type, "distance_m": round(r.distance_m)}
+        for r in rows
+    ]
+
+
+
+9. /routers/poi.py:
+
+"""Пользовательские точки: CRUD, радиальный поиск и GeoJSON-слой.
+
+Все мутации требуют авторизации; право владения проверяется в самом
+WHERE-условии — чужая точка неотличима от несуществующей (404).
+"""
+
+import json
+import logging
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from geoalchemy2 import functions as geo_func
+from sqlalchemy import func, literal_column, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
+
+from database import get_session
+from models import User, UserPoi
+from queries import nearby_stmt
+from routers.auth import require_user
+from schemas import POICreate, POIOut, POIListOut, POIUpdate
+
+logger = logging.getLogger(__name__)
+
+#: Значение категории по умолчанию; единственное место в модуле.
+DEFAULT_POI_TYPE = "other"
+SRID = 4326
+#: Жёсткий потолок числа точек в одном ответе GeoJSON.
+USER_POI_LIMIT_MAX = 20000
+
+router = APIRouter(prefix="/api/pois", tags=["POI"])
+
+
+def _as_geometry(raw: str | None) -> dict | None:
+    """Разбирает текст GeoJSON в объект; NULL-геометрия → None.
+
+    GeoJSON-спека допускает "geometry": null, и Leaflet корректно
+    пропускает такие фичи. Прямой json.loads(None) бросил бы TypeError
+    и обнулил весь слой ответом 500 из-за одного ряда.
+    """
+    return json.loads(raw) if raw is not None else None
+
+
+def _as_props(raw) -> dict:
+    """Возвращает JSON-объект properties независимо от способа материализации.
+
+    Колонка jsonb без явного приведения типа приходит из asyncpg строкой —
+    парсим её; если драйвер уже вернул dict, оставляем как есть;
+    None → пустой объект.
+    """
+    if isinstance(raw, str):
+        return json.loads(raw)
+    return raw if isinstance(raw, dict) else {}
+
+
+def _rows_to_pois(rows) -> list[POIOut]:
+    """Преобразует строки результата запроса в Pydantic-объекты.
+
+    NULL-тип подменяется на DEFAULT_POI_TYPE — «грязные» данные БД
+    нормализуются до отдачи клиенту.
+    """
+    return [
+        POIOut(
+            id=r.fid,
+            lat=r.lat,
+            lon=r.lon,
+            name=r.name,
+            type=r.type or DEFAULT_POI_TYPE,
+        )
+        for r in rows
+    ]
+
+
+@router.get("")
+async def get_pois(
+    poi_type: str | None = Query(None, alias="type"),
+    limit: int = Query(1000, ge=1, le=10000),
+    offset: int = Query(0, ge=0),
+    session: AsyncSession = Depends(get_session),
+):
+    """Список точек с пагинацией и фильтром по категории.
+
+    Фильтр выполняется в SQL (WHERE), пагинация стабильна благодаря
+    сортировке по fid. Координаты считаются на стороне СУБД через
+    ST_PointOnSurface. URL-параметр называется type (алиас), а не poi_type.
+    """
+    stmt = (
+        select(
+            UserPoi.fid,
+            func.ST_Y(geo_func.ST_PointOnSurface(UserPoi.geom)).label("lat"),
+            func.ST_X(geo_func.ST_PointOnSurface(UserPoi.geom)).label("lon"),
+            UserPoi.name,
+            UserPoi.type,
+        )
+        .order_by(UserPoi.fid)
+        .limit(limit)
+        .offset(offset)
+    )
+
+    if poi_type:
+        stmt = stmt.where(UserPoi.type == poi_type)
+
+    rows = (await session.execute(stmt)).all()
+    return POIListOut(items=_rows_to_pois(rows), count=len(rows))
+
+
+@router.get("/nearby")
+async def get_pois_nearby(  # объявлен ДО /{fid}: иначе "nearby" поймали бы как fid
+    lat: float = Query(ge=-90, le=90),
+    lon: float = Query(ge=-180, le=180),
+    radius_m: float = Query(500, gt=0, le=50000),
+    limit: int = Query(100, ge=1, le=1000),
+    session: AsyncSession = Depends(get_session),
+):
+    """Радиальный поиск по своим точкам.
+
+    Возвращает точки в радиусе radius_m метров от (lat, lon),
+    отсортированные по удалённости, с полем distance_m (метры, округлённые).
+    """
+    stmt = nearby_stmt(UserPoi, lat, lon, radius_m, limit)
+    rows = (await session.execute(stmt)).all()
+    return [
+        {"id": r.fid, "lat": r.lat, "lon": r.lon,
+         "name": r.name, "type": r.type, "distance_m": round(r.distance_m)}
+        for r in rows
+    ]
+
+
+@router.get("/pois-geojson")
+async def get_pois_geojson(
+    limit: int = Query(5000, ge=1, le=USER_POI_LIMIT_MAX),
+    session: AsyncSession = Depends(get_session),
+):
+    """Слой своих точек в формате GeoJSON FeatureCollection.
+
+    Геометрия сериализуется на стороне СУБД (ST_AsGeoJSON), properties
+    собираются из всех колонок таблицы, кроме geom и fid. Слой не имеет
+    bbox-фильтра: пользовательских точек немного, а фронт кэширует слой.
+    Флаг truncated сообщает клиенту, что ответ обрезан лимитом.
+
+    to_jsonb принимает ссылку на строку FROM по её алиасу, поэтому таблице
+    даётся короткий алиас t — как и в слоях справочников.
+    """
+    tbl = aliased(UserPoi, name="t")
+
+    stmt = (
+        select(
+            tbl.fid,
+            func.ST_AsGeoJSON(tbl.geom, 6).label("geometry"),
+            func.to_jsonb(literal_column('"t"'))
+            .op("-")("geom")
+            .op("-")("fid")
+            .label("properties"),
+        )
+        .order_by(tbl.fid)
+        .limit(limit)
+    )
+    rows = (await session.execute(stmt)).all()
+
+    total = await session.scalar(select(func.count()).select_from(UserPoi))
+    if not rows and total:
+        # Слой пуст, хотя записи в таблице есть: обычно геометрия лежит
+        # не в SRID 4326. ST_AsGeoJSON сам по себе не падает, но bbox-фильтр
+        # и ST_DWithin молча не находят точек при несовпадении SRID.
+        logger.info(
+            "pois-geojson: 0 объектов при total=%d — проверьте ST_SRID(geom)", total
+        )
+
+    features = [
+        {
+            "type": "Feature",
+            "id": r.fid,
+            "geometry": _as_geometry(r.geometry),
+            "properties": _as_props(r.properties),
+        }
+        for r in rows
+    ]
+    return Response(
+        content=json.dumps(
+            {
+                "type": "FeatureCollection",
+                "features": features,
+                "count": len(features),
+                "truncated": len(features) >= USER_POI_LIMIT_MAX,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ),
+        media_type="application/geo+json",
+    )
+
+
+@router.post("", response_model=POIOut, status_code=201)
+async def add_poi(
+    poi: POICreate,
+    user: User = Depends(require_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Создаёт точку от имени текущего пользователя.
+
+    Геометрия собирается SQL-выражением ST_Multi(ST_SetSRID(ST_MakePoint(...))):
+    точка → присвоение SRID 4326 → оборачивание в MULTIPOINT под тип колонки.
+    Код ответа 201 по REST-конвенции.
+    """
+    obj = UserPoi(
+        name=poi.name,
+        type=poi.type or DEFAULT_POI_TYPE,
+        owner_id=user.id,
+        geom=geo_func.ST_Multi(
+            geo_func.ST_SetSRID(geo_func.ST_MakePoint(poi.lon, poi.lat), SRID)
+        ),
+    )
+    session.add(obj)
+    await session.commit()
+    await session.refresh(obj)
+
+    return POIOut(id=obj.fid, name=obj.name, lat=poi.lat, lon=poi.lon, type=obj.type)
+
+
+@router.patch("/{fid}", response_model=POIOut)
+async def update_poi(
+    fid: int,
+    data: POIUpdate,
+    user: User = Depends(require_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Частично обновляет свою точку.
+
+    Применяются только переданные поля (exclude_unset). Координаты меняются
+    строго парой — иначе 400. Право владения проверяется в WHERE: чужая или
+    несуществующая точка дают одинаковый 404. Координаты для ответа
+    перечитываются из БД через ST_X/ST_Y.
+    """
+    obj = await session.scalar(
+        select(UserPoi).where(UserPoi.fid == fid, UserPoi.owner_id == user.id)
+    )
+    if obj is None:
+        raise HTTPException(404, "Точка не найдена")
+
+    fields = data.model_dump(exclude_unset=True)
+    lat, lon = fields.pop("lat", None), fields.pop("lon", None)
+
+    if (lat is None) != (lon is None):
+        raise HTTPException(400, "Для изменения координат передайте lat и lon вместе")
+    if lat is not None and lon is not None:
+        obj.geom = geo_func.ST_Multi(
+            geo_func.ST_SetSRID(geo_func.ST_MakePoint(lon, lat), SRID)
+        )
+
+    for field, value in fields.items():
+        setattr(obj, field, value)
+
+    await session.commit()
+    await session.refresh(obj)
+
+    row = (await session.execute(
+        select(
+            func.ST_Y(geo_func.ST_PointOnSurface(UserPoi.geom)).label("lat"),
+            func.ST_X(geo_func.ST_PointOnSurface(UserPoi.geom)).label("lon"),
+        ).where(UserPoi.fid == fid)
+    )).one()
+    return POIOut(id=obj.fid, name=obj.name, lat=row.lat, lon=row.lon, type=obj.type)
+
+
+@router.delete("/{fid}", status_code=204)
+async def delete_poi(
+    fid: int,
+    user: User = Depends(require_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Удаляет свою точку. Успех — пустой ответ 204; иначе 404."""
+    obj = await session.scalar(
+        select(UserPoi).where(UserPoi.fid == fid, UserPoi.owner_id == user.id)
+    )
+    if obj is None:
+        raise HTTPException(404, "Точка не найдена")
+    await session.delete(obj)
+    await session.commit()
+
+
+
+
+
+10. /static/index.html:
+
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Места интереса: Калининградская область</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css">
+<link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css">
+<style>
+:root {
+--accent: #2563eb;
+--accent-dark: #1d4ed8;
+--danger: #dc2626;
+--bg: #ffffff;
+--text: #1f2937;
+--muted: #6b7280;
+--border: #e5e7eb;
+--radius: 10px;
+--shadow: 0 4px 16px rgba(0,0,0,.12);
+}
+
+* { box-sizing: border-box; }
+
+html, body { margin: 0; padding: 0; height: 100%; font: 14px/1.45 system-ui, sans-serif; color: var(--text); }
+
+#map { height: 100%; }
+
+/* ---------- Панель ---------- */
+.panel {
+position: absolute;
+top: 12px; right: 12px;
+z-index: 1000;
+width: 280px;
+max-height: calc(100% - 24px);
+overflow-y: auto;
+background: var(--bg);
+border-radius: var(--radius);
+box-shadow: var(--shadow);
+padding: 14px;
+transition: transform .25s ease;
+}
+.panel.collapsed { transform: translateX(calc(100% + 16px)); }
+
+.panel-toggle {
+position: absolute;
+top: 12px; right: 12px;
+z-index: 1001;
+width: 38px; height: 38px;
+border: none; border-radius: var(--radius);
+background: var(--bg);
+box-shadow: var(--shadow);
+font-size: 17px; cursor: pointer;
+display: none;
+}
+/* Кнопка работает только когда стоит ПОСЛЕ панели в разметке:
+селектор ~ выбирает лишь последующих соседей */
+.panel.collapsed ~ .panel-toggle { display: block; }
+
+.panel h4 {
+margin: 16px 0 6px;
+font-size: 12px;
+letter-spacing: .06em;
+text-transform: uppercase;
+color: var(--muted);
+}
+.panel h4:first-child { margin-top: 0; }
+
+.panel label { display: flex; align-items: center; gap: 6px; margin: 5px 0; cursor: pointer; }
+.panel input[type=text], .panel input[type=email], .panel input[type=password],
+.panel input[type=number], .panel select {
+width: 100%;
+padding: 7px 9px;
+border: 1px solid var(--border);
+border-radius: 7px;
+font: inherit;
+outline: none;
+}
+.panel input:focus, .panel select:focus { border-color: var(--accent); }
+
+.btn {
+width: 100%;
+margin-top: 8px;
+padding: 8px;
+border: none; border-radius: 7px;
+background: var(--accent);
+color: #fff;
+font: inherit; font-weight: 600;
+cursor: pointer;
+}
+.btn:hover { background: var(--accent-dark); }
+.btn:disabled { background: var(--border); color: var(--muted); cursor: default; }
+.btn.secondary { background: #fff; color: var(--text); border: 1px solid var(--border); }
+.btn.secondary:hover { background: #f3f4f6; }
+.btn.danger { background: var(--danger); }
+
+.user-line {
+display: flex; align-items: center; justify-content: space-between;
+font-size: 13px;
+}
+.user-line .email { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+.logout { border: none; background: none; color: var(--accent); cursor: pointer; padding: 0; }
+
+/* ---------- Превью точки ---------- */
+#pending-marker {
+width: 14px; height: 14px;
+border-radius: 50%;
+border: 3px solid #f39c12;
+background: rgba(243,156,18,.35);
+pointer-events: none;
+animation: pulse 1.2s infinite;
+}
+@keyframes pulse {
+0%, 100% { transform: scale(1); opacity: 1; }
+50% { transform: scale(1.4); opacity: .7; }
+}
+
+/* ---------- Тосты ---------- */
+#toasts {
+position: absolute;
+bottom: 20px; left: 50%;
+transform: translateX(-50%);
+z-index: 1100;
+display: flex; flex-direction: column; gap: 8px;
+align-items: center;
+}
+.toast {
+padding: 9px 16px;
+border-radius: 8px;
+color: #fff;
+font-size: 13px;
+box-shadow: var(--shadow);
+animation: toast-in .25s ease;
+}
+.toast.ok { background: #16a34a; }
+.toast.err { background: var(--danger); }
+.toast.info { background: #374151; }
+@keyframes toast-in { from { opacity: 0; transform: translateY(8px); } }
+
+/* ---------- Модальное окно ---------- */
+.modal-backdrop {
+position: fixed; inset: 0;
+z-index: 1200;
+background: rgba(0,0,0,.4);
+display: none;
+align-items: center; justify-content: center;
+}
+.modal-backdrop.open { display: flex; }
+.modal {
+width: 320px;
+background: var(--bg);
+border-radius: var(--radius);
+box-shadow: var(--shadow);
+padding: 18px;
+}
+.modal h3 { margin: 0 0 12px; font-size: 16px; }
+.modal-actions { display: flex; gap: 8px; margin-top: 14px; }
+.modal-actions .btn { margin-top: 0; }
+
+/* ---------- Мобильная версия ---------- */
+@media (max-width: 640px) {
+.panel { width: calc(100% - 24px); top: auto; bottom: 12px; max-height: 45%; }
+.panel.collapsed { transform: translateY(calc(100% + 16px)); }
+#toasts { bottom: auto; top: 70px; }
+}
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<div class="panel" id="panel">
+<button class="btn secondary" id="btn_close_panel" style="float:right; width:auto; padding:2px 9px;">×</button>
+
+<h4>Вход</h4>
+<div id="auth_block">
+<input id="auth_email" type="email" placeholder="email">
+<input id="auth_pass" type="password" placeholder="пароль" style="margin-top:6px">
+<button class="btn" id="btn_login">Войти</button>
+<button class="btn secondary" id="btn_register">Зарегистрироваться</button>
+</div>
+<div id="user_block" style="display:none">
+<div class="user-line">
+<span class="email" id="user_email"></span>
+<button class="logout" id="btn_logout">Выйти</button>
+</div>
+</div>
+
+<h4>Слои</h4>
+
+<details class="layer-group" open>
+    <summary>Места интереса</summary>
+    <label><input type="checkbox" id="lyr_osm" checked> Точки (OpenStreetMap)</label>
+    <label><input type="checkbox" id="lyr_fsq"> Точки (Foursquare)</label>
+    <label><input type="checkbox" id="lyr_poly"> Полигоны (OpenStreetMap)</label>
+</details>
+
+<details class="layer-group" open>
+    <summary>Мои данные</summary>
+    <label><input type="checkbox" id="lyr_user" checked> Мои точки</label>
+</details>
+
+<button class="btn secondary" id="btn_locate">Моё местоположение</button>
+
+
+<h4>Добавить точку</h4>
+<input id="poi_name" type="text" placeholder="Название">
+<select id="poi_type" style="margin-top:6px">
+<option value="other">Другое</option>
+<option value="sight">Достопримечательность</option>
+<option value="park">Парк</option>
+<option value="museum">Музей</option>
+</select>
+<button class="btn" id="btn_add">Кликнуть по карте → добавить</button>
+
+<h4>Поиск рядом</h4>
+<select id="near_layer">
+<option value="poi_fsq_point">Foursquare</option>
+<option value="poi_osm_point">OpenStreetMap</option>
+<option value="user">Мои точки</option>
+</select>
+<input id="near_radius" type="number" value="500" min="10" max="50000" style="margin-top:6px">
+<button class="btn secondary" id="btn_near">Найти вокруг центра карты</button>
+</div>
+
+<!-- Кнопка обязана стоять ПОСЛЕ панели: CSS-селектор
+.panel.collapsed ~ .panel-toggle работает только для
+последующих соседей -->
+<button class="panel-toggle" id="btn_open_panel">☰</button>
+
+<!-- Модальное окно редактирования -->
+<div class="modal-backdrop" id="edit_modal">
+<div class="modal">
+<h3>Редактирование точки</h3>
+<input id="edit_name" type="text" placeholder="Название">
+<select id="edit_type" style="margin-top:8px; width:100%; padding:7px 9px; border:1px solid var(--border); border-radius:7px; font:inherit;">
+<option value="other">Другое</option>
+<option value="sight">Достопримечательность</option>
+<option value="park">Парк</option>
+<option value="museum">Музей</option>
+</select>
+<div class="modal-actions">
+<button class="btn" id="btn_save_edit">Сохранить</button>
+<button class="btn secondary" id="btn_cancel_edit">Отмена</button>
+</div>
+</div>
+</div>
+
+<div id="toasts"></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js"></script>
+<script>
+// ---------- Тосты вместо строки статуса ----------
+function toast(message, kind = 'info', ms = 3500) {
+const el = document.createElement('div');
+el.className = 'toast ' + kind;
+el.textContent = message;
+document.getElementById('toasts').appendChild(el);
+setTimeout(() => el.remove(), ms);
+}
+const err = m => toast(m, 'err');
+
+// ---------- Авторизация ----------
+const getToken = () => localStorage.getItem('token') || '';
+function authHeaders(extra = {}) {
+const h = { 'Content-Type': 'application/json', ...extra };
+if (getToken()) h.Authorization = 'Bearer ' + getToken();
+return h;
+}
+function requireAuth() {
+if (getToken()) return true;
+err('Сначала войдите');
+return false;
+}
+
+// ---------- Карта ----------
+// Стартовый вид подобран под фактический охват данных (Калининград);
+// при первой успешной загрузке слоя вид всё равно автоподгонится
+// под реальные границы через fitBounds — см. refreshLayer.
+const map = L.map('map').setView([54.7104, 20.4522], 12);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+{ maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(map);
+
+const COLORS = { sight: '#e74c3c', park: '#2ecc71', museum: '#9b59b6', other: '#3498db' };
+
+function pointStyle(f) {
+const c = COLORS[f.properties?.type] || COLORS.other;
+return { radius: 6, color: c, fillColor: c, fillOpacity: 0.8, weight: 1 };
+}
+// Фолбэк: если name/type отсутствуют — пробуем cat_name (Foursquare),
+// а при полностью пустых properties показываем их ключи, чтобы
+// расхождение с бэкендом было видно сразу на интерфейсе.
+function popupHtml(f) {
+const p = f.properties || {};
+const title = p.name || p.cat_name || 'Без названия';
+const type = p.type || p.cat_name || (Object.keys(p).length ? Object.keys(p).join(', ') : '—');
+return `<b>${title}</b><br>Тип: ${type}`;
+}
+function bindPopup(f, layer) {
+layer.bindPopup(popupHtml(f));
+}
+function userPopup(f, layer) {
+layer.bindPopup(popupHtml(f) +
+(f.id ? `<br><button data-edit="${f.id}">Изменить</button>
+<button data-del="${f.id}">Удалить</button>` : ''));
+}
+
+// ---------- Слои ----------
+const LAYER_CFG = {
+osm: { url: '/api/layers/poi_osm_point', label: 'POI (OSM)', clustered: true,
+options: { pointToLayer: (f, ll) => L.circleMarker(ll, pointStyle(f)), onEachFeature: bindPopup } },
+fsq: { url: '/api/layers/poi_fsq_point', label: 'POI (Foursquare)', clustered: true,
+options: { pointToLayer: (f, ll) => L.circleMarker(ll, pointStyle(f)), onEachFeature: bindPopup } },
+poly: { url: '/api/layers/poi_osm_polygon', label: 'Полигоны OSM', clustered: false,
+options: { style: { color: '#8e44ad', weight: 2, fillOpacity: 0.15 }, onEachFeature: bindPopup } },
+user: { url: '/api/pois/pois-geojson', label: 'Мои точки', clustered: true,
+options: { pointToLayer: (f, ll) => L.circleMarker(ll,
+{ radius: 8, color: '#f39c12', fillOpacity: 0.9, weight: 2 }), onEachFeature: userPopup } },
+};
+
+const state = {};
+
+// ВАЖНО: группа создаётся сразу, а L.geoJSON собирается в refreshLayer
+// уже после получения данных. Иначе markerClusterGroup при addLayer()
+// разворачивает пустой LayerGroup в ноль маркеров, больше ничего
+// не слушает — и точечные слои молча не отображаются.
+function layerFor(key) {
+if (!state[key]) {
+const cfg = LAYER_CFG[key];
+const group = cfg.clustered
+? L.markerClusterGroup({ maxClusterRadius: 60, showCoverageOnHover: false })
+: L.layerGroup();
+state[key] = { group };
+}
+return state[key];
+}
+
+function currentBbox() {
+const b = map.getBounds();
+return [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()].join(',');
+}
+
+// Разворачивает MultiPoint в отдельные Point-фичи.
+// Leaflet собирает MultiPoint в один FeatureGroup, попап которого
+// не открывается кликом по точке внутри кластера — поэтому лучше
+// иметь по самостоятельному маркеру на каждую координату.
+function flattenFeatures(features) {
+const out = [];
+for (const f of features) {
+const g = f.geometry;
+if (g && g.type === 'MultiPoint' && Array.isArray(g.coordinates)) {
+for (const c of g.coordinates) {
+out.push({...f, geometry: {type: 'Point', coordinates: c}});
+}
+} else {
+out.push(f);
+}
+}
+return out;
+}
+
+async function refreshLayer(key) {
+const { group } = layerFor(key);
+const params = new URLSearchParams({ bbox: currentBbox(), limit: 5000 });
+const resp = await fetch(`${LAYER_CFG[key].url}?${params}`, { headers: authHeaders() });
+if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+const geojson = await resp.json();
+
+const count = geojson.features?.length ?? 0;
+console.info(`[слой ${key}] объектов: ${count}, bbox: ${params.get('bbox')}, ` +
+`пример координат:`, geojson.features?.[0]?.geometry?.coordinates);
+
+if (geojson.truncated) toast('Показаны не все объекты — приблизьте карту', 'info');
+
+group.clearLayers();
+if (count > 0) {
+let geo;
+try {
+geo = L.geoJSON(
+{ type: 'FeatureCollection', features: flattenFeatures(geojson.features || []) },
+LAYER_CFG[key].options
+);
+} catch (e) {
+console.error(`[слой ${key}] ошибка разбора GeoJSON:`, e, geojson.features[0]);
+throw new Error('сервер вернул некорректный GeoJSON');
+}
+const layers = geo.getLayers();
+if (layers.length === 0) {
+// Фичи есть, но маркеры не создались: обычно геометрия не Point/MultiPoint
+console.warn(`[слой ${key}] фич: ${count}, создано маркеров: 0 — ` +
+`проверьте тип геометрии:`, geojson.features[0]?.geometry);
+}
+// Раскладываем по одному: markerClusterGroup корректно обрабатывает
+// только точечные addLayer, а не вложенные LayerGroup.
+layers.forEach(layer => group.addLayer(layer));
+
+// Один раз подгоняем вид под реальный охват данных (по первому
+// успешно загруженному точечному слою) — стартовый вид карты
+// перестаёт зависеть от того, в каком городе лежит справочник.
+if (layers.length && !state[key].fitted && key !== 'poly') {
+state[key].fitted = true;
+if (!Object.keys(state).some(k => k !== key && state[k].fitted)) {
+map.fitBounds(geo.getBounds().pad(0.15));
+}
+}
+}
+}
+
+async function toggleLayer(key, show) {
+const { group } = layerFor(key);
+if (!show) { map.removeLayer(group); return; }
+if (!map.hasLayer(group)) group.addTo(map);
+try {
+await refreshLayer(key);
+} catch (e) { err('Ошибка загрузки слоя: ' + e.message); }
+}
+
+// Обновление включённых слоёв после перемещения карты
+let reloadTimer = null;
+map.on('moveend', () => {
+clearTimeout(reloadTimer);
+reloadTimer = setTimeout(() => {
+for (const key of Object.keys(LAYER_CFG)) {
+if (document.getElementById('lyr_' + key).checked && map.hasLayer(layerFor(key).group)) {
+refreshLayer(key).catch(e => err('Ошибка: ' + e.message));
+}
+}
+}, 500);
+});
+
+for (const key of Object.keys(LAYER_CFG)) {
+document.getElementById('lyr_' + key).addEventListener('change',
+e => toggleLayer(key, e.target.checked));
+}
+
+// ---------- Геолокация ----------
+document.getElementById('btn_locate').addEventListener('click', () => {
+if (!navigator.geolocation) { err('Геолокация недоступна'); return; }
+navigator.geolocation.getCurrentPosition(
+pos => {
+map.setView([pos.coords.latitude, pos.coords.longitude], 15);
+L.circleMarker([pos.coords.latitude, pos.coords.longitude],
+{ radius: 8, color: '#2563eb', fillOpacity: 0.7 })
+.bindPopup('Вы здесь')
+.addTo(map);
+},
+() => err('Не удалось определить местоположение')
+);
+});
+
+// ---------- Кнопки в попапе «Мои точки» ----------
+let editingFid = null;
+
+map.on('popupopen', e => {
+const el = e.popup.getElement();
+if (!el) return;
+const edit = el.querySelector('[data-edit]');
+const del = el.querySelector('[data-del]');
+if (edit) edit.onclick = () => openEditModal(+edit.dataset.edit);
+if (del) del.onclick = () => deletePoi(+del.dataset.del);
+});
+
+function openEditModal(fid) {
+editingFid = fid;
+map.closePopup();
+document.getElementById('edit_modal').classList.add('open');
+document.getElementById('edit_name').focus();
+}
+
+document.getElementById('btn_cancel_edit').addEventListener('click', () => {
+document.getElementById('edit_modal').classList.remove('open');
+});
+
+document.getElementById('btn_save_edit').addEventListener('click', async () => {
+if (editingFid === null) return;
+const body = {};
+const name = document.getElementById('edit_name').value;
+const type = document.getElementById('edit_type').value;
+if (name) body.name = name;
+body.type = type;
+
+const resp = await fetch(`/api/pois/${editingFid}`, {
+method: 'PATCH', headers: authHeaders(), body: JSON.stringify(body)
+});
+document.getElementById('edit_modal').classList.remove('open');
+editingFid = null;
+if (!resp.ok) { err('Не удалось сохранить'); return; }
+toast('Сохранено', 'ok');
+await refreshLayer('user');
+});
+
+async function deletePoi(fid) {
+const resp = await fetch(`/api/pois/${fid}`, { method: 'DELETE', headers: authHeaders() });
+if (resp.status === 401) { err('Войдите, чтобы удалять точки'); return; }
+if (!resp.ok) { err('Ошибка удаления'); return; }
+toast('Точка удалена', 'ok');
+await refreshLayer('user');
+}
+
+// ---------- Поиск рядом ----------
+let nearLayerGroup = null;
+
+async function searchNearby() {
+const layerKey = document.getElementById('near_layer').value;
+const radius = +document.getElementById('near_radius').value || 500;
+const c = map.getCenter();
+const url = layerKey === 'user' ? '/api/pois/nearby' : `/api/layers/${layerKey}/nearby`;
+
+const resp = await fetch(`${url}?lat=${c.lat}&lon=${c.lng}&radius_m=${radius}`,
+{ headers: authHeaders() });
+if (!resp.ok) { err('Ошибка поиска'); return; }
+const items = await resp.json();
+
+if (nearLayerGroup) map.removeLayer(nearLayerGroup);
+nearLayerGroup = L.markerClusterGroup({ maxClusterRadius: 40 });
+items.forEach(it => {
+L.circleMarker([it.lat, it.lon], { radius: 7, color: '#c0392b', fillOpacity: 0.6 })
+.bindPopup(`<b>${it.name || '—'}</b><br>${it.distance_m} м`)
+.addTo(nearLayerGroup);
+});
+nearLayerGroup.addTo(map);
+toast(`Найдено: ${items.length} в радиусе ${radius} м`, 'ok');
+}
+document.getElementById('btn_near').addEventListener('click', searchNearby);
+
+// ---------- Добавление точки с превью ----------
+let pendingPoint = false;
+let previewMarker = null;
+const btnAdd = document.getElementById('btn_add');
+
+btnAdd.addEventListener('click', () => {
+if (!requireAuth()) return;
+pendingPoint = !pendingPoint;
+btnAdd.textContent = pendingPoint ? 'Отменить выбор места' : 'Кликнуть по карте → добавить';
+btnAdd.classList.toggle('secondary', pendingPoint);
+document.getElementById('map').style.cursor = pendingPoint ? 'crosshair' : '';
+});
+
+// Превью под курсором: пользователь видит, куда встанет точка
+map.on('mousemove', e => {
+if (!pendingPoint) return;
+if (!previewMarker) {
+previewMarker = L.marker(e.latlng, {
+icon: L.divIcon({ className: '', html: '<div id="pending-marker"></div>', iconSize: [14, 14] }),
+interactive: false
+}).addTo(map);
+} else {
+previewMarker.setLatLng(e.latlng);
+}
+});
+map.on('click', () => {
+if (previewMarker) { map.removeLayer(previewMarker); previewMarker = null; }
+});
+
+map.on('click', async e => {
+if (!pendingPoint) return;
+pendingPoint = false;
+btnAdd.textContent = 'Кликнуть по карте → добавить';
+btnAdd.classList.remove('secondary');
+document.getElementById('map').style.cursor = '';
+
+const name = document.getElementById('poi_name').value || null;
+const type = document.getElementById('poi_type').value;
+
+const resp = await fetch('/api/pois', {
+method: 'POST', headers: authHeaders(),
+body: JSON.stringify({ name, lat: e.latlng.lat, lon: e.latlng.lng, type })
+});
+if (resp.status === 401) { err('Войдите, чтобы добавлять точки'); return; }
+if (!resp.ok) { err('Ошибка сохранения'); return; }
+toast('Точка добавлена', 'ok');
+document.getElementById('poi_name').value = '';
+await refreshLayer('user');
+});
+
+// ---------- Вход / регистрация / выход ----------
+async function doAuth(method) {
+const email = document.getElementById('auth_email').value;
+const password = document.getElementById('auth_pass').value;
+const resp = await fetch('/api/auth/' + method, {
+method: 'POST',
+headers: { 'Content-Type': 'application/json' },
+body: JSON.stringify({ email, password })
+});
+if (!resp.ok) {
+const e = await resp.json().catch(() => ({}));
+err(e.detail || 'Ошибка');
+return;
+}
+const data = await resp.json();
+if (data.access_token) {
+localStorage.setItem('token', data.access_token);
+localStorage.setItem('email', email);
+toast('Вы вошли', 'ok');
+} else {
+toast('Зарегистрирован — теперь войдите', 'info');
+}
+updateAuthUI();
+}
+
+document.getElementById('btn_login').addEventListener('click', () => doAuth('login'));
+document.getElementById('btn_register').addEventListener('click', () => doAuth('register'));
+
+document.getElementById('btn_logout').addEventListener('click', () => {
+localStorage.removeItem('token');
+localStorage.removeItem('email');
+updateAuthUI();
+toast('Вы вышли', 'info');
+});
+
+function updateAuthUI() {
+const logged = !!getToken();
+document.getElementById('auth_block').style.display = logged ? 'none' : 'block';
+document.getElementById('user_block').style.display = logged ? 'block' : 'none';
+document.getElementById('user_email').textContent = logged ? localStorage.getItem('email') : '';
+}
+updateAuthUI();
+
+// ---------- Сворачивание панели ----------
+const panel = document.getElementById('panel');
+document.getElementById('btn_close_panel').addEventListener('click', () => panel.classList.add('collapsed'));
+document.getElementById('btn_open_panel').addEventListener('click', () => panel.classList.remove('collapsed'));
+
+// ---------- Стартовая загрузка ----------
+toggleLayer('osm', true);
+toggleLayer('user', true);
+</script>
+</body>
+</html>
+
+
+
+
+
+
+11. main.py:
+
+"""Точка входа приложения: сборка FastAPI, lifespan, роутеры, статика.
+
+Запуск: uvicorn main:app. При старте создаёт схему, расширение PostGIS
+и только собственные таблицы (users, user_pois) — импортированные
+справочники уже существуют.
+"""
+
+import logging
+import sys
+import traceback
+from contextlib import asynccontextmanager
+
+# --- Логирование: настраиваем ДО импорта роутеров и моделей -----------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
+    stream=sys.stdout,
+)
+logger = logging.getLogger("app")
+
+from fastapi import FastAPI, Request                 # noqa: E402
+from fastapi.responses import FileResponse, JSONResponse  # noqa: E402
+from fastapi.staticfiles import StaticFiles          # noqa: E402
+from sqlalchemy import text                          # noqa: E402
+
+from database import SCHEMA, engine                  # noqa: E402
+from models import Base, User, UserPoi               # noqa: E402
+from routers import auth, layers, poi                # noqa: E402
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """События запуска и остановки приложения.
+
+    До yield — startup: расширение PostGIS, схема и собственные таблицы
+    (create_all идемпотентен, безопасен при каждом старте).
+    После yield — shutdown: корректное закрытие пула соединений.
+    """
+    logger.info("Startup: инициализация БД (PostGIS, схема %s, таблицы)", SCHEMA)
+    async with engine.begin() as conn:
+        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS postgis"))
+        await conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{SCHEMA}"'))
+        await conn.run_sync(
+            Base.metadata.create_all,
+            tables=[User.__table__, UserPoi.__table__],
+        )
+    logger.info("Startup завершён, сервер готов")
+    yield
+    logger.info("Shutdown: закрываем пул соединений")
+    await engine.dispose()
+
+
+app = FastAPI(title="Map App", lifespan=lifespan)
+app.include_router(auth.router)
+app.include_router(poi.router)
+app.include_router(layers.router)
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    """Ловит любое необработанное исключение и печатает полный трейсбек.
+
+    Без этого обработчика часть ошибок глушится Starlette, и вместо
+    причины в консоли остаётся только «Internal Server Error».
+    """
+    logger.error(
+        "Unhandled error on %s %s\n%s",
+        request.method,
+        request.url.path,
+        traceback.format_exc(),
+    )
+    return JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
+
+
+@app.get("/")
+async def index():
+    """Главная страница: отдаёт static/index.html с картой."""
+    return FileResponse("static/index.html")
+
+
+app.mount("/static", StaticFiles(directory="static"), name="static")
+
+
+
+12. requirements.txt:
+
+fastapi
+uvicorn[standard]
+sqlalchemy[asyncio]
+greenlet
+asyncpg
+geoalchemy2
+pydantic>=2
+pyjwt
+bcrypt

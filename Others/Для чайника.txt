@@ -1,0 +1,859 @@
+Построчный разбор проекта «для дилетанта»
+Начну с одной аналогии, через которую дальше всё будет объясняться.
+
+Представьте ресторан.
+
+Браузер — гость с меню в руках (страница index.html).
+FastAPI — официант: принимает заказ, следит, чтобы заказ был вежливым и корректным.
+routers/ — разные официанты за разными стойками: один ведёт регистрацию гостей, другой — точки на карте, третий — готовые справочники.
+PostgreSQL — кухня со складом (база данных), где хранятся все продукты.
+SQLAlchemy — переводчик между официантом и кухней: официант говорит «сделай точку», переводчик превращает это в команды кухне.
+Pydantic-схемы — бракер на входе: не пропустит заказ «широта = 999» или «пароль из 2 букв».
+security.py — кассир с браслетами: выдал гостю браслет после входа, дальше все «я плачу» проверяются по браслету.
+Теперь идём по файлам.
+
+1. database.py — ключ от кухни и стойка выдачи рукавиц
+python
+import os
+Подключаем библиотеку для чтения переменных окружения — «настроек из командной строки сервера».
+
+python
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+Три инструмента из SQLAlchemy:
+
+create_async_engine — создать движок (менеджер связи с базой);
+async_sessionmaker — фабрика сессий (форма для отливки сессий);
+AsyncSession — сама сессия (тип объекта).
+Что такое сессия — чуть ниже, на функции.
+
+python
+SCHEMA = "map_app1"
+Имя схемы — это как папка внутри базы. В одной базе PostgreSQL может лежать много проектов, каждый в своей «папке», чтобы не путались.
+
+python
+DB_DSN = os.getenv(
+    "DATABASE_URL",
+    "postgresql+asyncpg://app:app@localhost:5432/map_app",
+)
+Строка подключения. Читается так: «возьми настройку DATABASE_URL из окружения; если её нет — используй запасной адрес». Запасной адрес разбираем по частям:
+
+postgresql+asyncpg — база PostgreSQL, «язык» общения — драйвер asyncpg;
+app:app — логин и пароль (оба «app» — типично для разработки);
+localhost:5432 — база стоит на этом же компьютере, на порту 5432 (стандартный порт PostgreSQL);
+map_app — имя базы.
+python
+engine = create_async_engine(DB_DSN, echo=False, pool_size=5, max_overflow=10)
+Создаётся движок — единственный на всё приложение. Три настройки:
+
+echo=False — не печатать каждый SQL-запрос в консоль (для отладки включают True);
+pool_size=5 — держать наготове 5 «телефонных линий» до базы;
+max_overflow=10 — в часы пик открыть ещё до 10 временных линий.
+Почему пул? Подключение к базе — дорогая операция (рукопожатие, аутентификация). Открывать новое соединение на каждый клик пользователя — как звонить в справочную с нуля каждый раз. Пул — это 5–15 уже открытых линий, из которых запросы берут свободную и возвращают обратно.
+
+Важно: engine — это не подключение, а «диспетчер подключений». Реальная линия до базы откроется при первом настоящем запросе.
+
+python
+SessionMaker = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+Фабрика сессий. Два параметра:
+
+expire_on_commit=False — после сохранения (commit) не сбрасывать кэш объектов. Без этого флага SQLAlchemy после commit «забывал» объект и при следующем обращении к его атрибуту пытался сходить в базу синхронно (то есть заблокировав всё приложение) — это падает с легендарной ошибкой MissingGreenlet. Комментарий в коде предупреждает именно об этом.
+autoflush=False — не отправлять изменения в базу «сами собой» перед каждым запросом; только по явному commit.
+python
+async def get_session() -> AsyncSession:
+    async with SessionMaker() as session:
+        try:
+            yield session
+        except Exception:
+            await session.rollback()
+            raise
+Главная функция файла — раздатчик сессий. Как она работает на практике: любой эндпоинт в routers/poi.py или routers/auth.py объявляет параметр session: AsyncSession = Depends(get_session) — и FastAPI автоматически вызывает эту функцию перед эндпоинтом.
+
+Разберём построчно:
+
+async with SessionMaker() as session: — взяли сессию «напрокат». Когда блок закончится, сессия закроется автоматически, а соединение вернётся в пул.
+yield session — магическая точка: всё до yield выполняется до эндпоинта, всё после — после ответа пользователю. Само yield «отдаёт» сессию эндпоинту.
+except Exception: await session.rollback(); raise — если внутри эндпоинта случилась ошибка, откатываем транзакцию (никакие полусделанные изменения не «повиснут» в базе) и передаём ошибку дальше.
+Аналогия: официант берёт фартук (session), работает, а в конце — снимает фартук и вешает обратно. Если он уронил поднос (Exception) — грязь на полу не остаётся (rollback).
+
+Взаимодействие: этот файл используется всеми тремя роутерами (им нужен get_session) и main.py (ему нужен engine и SCHEMA).
+
+2. models.py — «паспорта» таблиц
+ORM-модель — это Python-класс, который описывает таблицу базы данных. SQLAlchemy читает класс и знает: «значит, в таблице есть колонка name длиной до 255 символов».
+
+python
+from geoalchemy2 import Geometry
+Геометрический тип из библиотеки GeoAlchemy2 — «колонка, в которой лежит не число и не строка, а фигура на карте».
+
+python
+from database import SCHEMA
+Импортируем имя схемы из database.py — вот первая видимая связь между файлами: модельм нужна «папка», а имя папки живёт в одном месте, чтобы не дублировать.
+
+python
+class Base(DeclarativeBase):
+    pass
+Общий «прародитель» всех моделей. SQLAlchemy через него ведёт реестр всех таблиц проекта — этот реестр потом использует main.py при создании таблиц.
+
+python
+class SpatialMixin:
+    fid: Mapped[int] = mapped_column(primary_key=True)
+Миксин — «начинка», которую можно подмешать в несколько классов. Здесь он добавляет первичный ключ fid (feature id — идентификатор геообъекта). Три гео-модели ниже наследуются от него, чтобы не писать одно и то же трижды.
+
+Три справочные таблицы (только чтение)
+python
+class PoiFsqPoint(Base, SpatialMixin):
+    __tablename__ = "_poi_fsq_point"
+    __table_args__ = {"schema": SCHEMA}
+__tablename__ — имя таблицы в базе. Подчёркивание в начале — договорённость: «служебная, только для чтения, наполняется внешним импортом».
+__table_args__ — «эта таблица лежит в схеме map_app1» (связка с database.py).
+python
+    geom = mapped_column(Geometry("MULTIPOINT", srid=4326))
+    name = mapped_column(String, nullable=True)
+    type = mapped_column("cat_name", String, nullable=True)
+geom — геометрия. MULTIPOINT — набор точек (у одного объекта может быть несколько координат). srid=4326 — система координат WGS 84, те самые привычные GPS-широта и долгота.
+name — название, может быть пустым (nullable=True).
+type — хитрость: колонки type в таблице нет, есть cat_name (название категории Foursquare). Первый аргумент mapped_column("cat_name", ...) говорит: «в коде я называюсь type, в базе — cat_name». Это удобно: оба роутера и queries.py работают с однородным атрибутом type, не зная, как он реально называется в конкретной таблице.
+PoiOsmPoint и PoiOsmPolygon устроены так же; различия:
+
+у OSM тип — честная колонка type длиной до 50 символов;
+PoiOsmPolygon — MULTIPOLYGON вместо MULTIPOINT: контуры зданий и парков — это площади, а не точки.
+Таблицы, которые создаёт само приложение
+python
+class User(Base):
+    __tablename__ = "users"
+    ...
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(255), unique=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+unique=True — два пользователя с одним email невозможны, база сама не даст.
+password_hash — в базе никогда нет самих паролей, только хэши (о них — в security.py).
+server_default=func.now() — если поле не указать при создании, база сама поставит текущее время.
+python
+class UserPoi(Base):
+    ...
+    fid: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str | None] = ...
+    type: Mapped[str | None] = ...
+    owner_id: Mapped[int | None] = mapped_column(
+        ForeignKey(f"{SCHEMA}.users.id"), nullable=True
+    )
+    geom = mapped_column(Geometry("MULTIPOINT", srid=4326))
+ForeignKey(...) — внешний ключ: «в этой колонке лежит id из таблицы users». Так база знает, кто владелец точки. nullable=True — историческая деталь: точки, созданные до появления авторизации, остались «ничьими» — их видят все, редактирует никто (эту логику потом увидим в routers/poi.py).
+
+Взаимодействие: модели читают SCHEMA из database.py; их используют queries.py (строит SQL), оба роутера (читают/пишут) и main.py (создаёт таблицы).
+
+3. queries.py — фабрика гео-запросов
+Проблема, которую решает файл: три справочные таблицы хранят «тип объекта» в разных местах, а поиск «что рядом» нужен по всем одинаково. Здесь это разруливают один раз, а роутеры просто зовут готовые функции.
+
+Кэш колонок
+python
+_columns_cache: dict[type, set[str]] = {}
+Словарь-запоминалка: «модель → набор реальных колонок». Заполняется один раз на жизнь процесса.
+
+python
+async def table_columns(session, model) -> set[str]:
+    cols = _columns_cache.get(model)
+    if cols is None:
+        ...
+Сначала смотрим кэш. Есть — возвращаем сразу, без похода в базу.
+Нет — лезем в базу. model.__table__.schema и model.__tablename__ — «где лежит таблица» из модели (связь с models.py).
+Запрос к information_schema.columns — это служебный каталог самой PostgreSQL, «справочник колонок всех таблиц». То есть мы спрашиваем у базы её реальное устройство, а не доверяем Python-описанию.
+cols = {r[0] for r in rows} — из ответа собираем множество имён колонок.
+Если колонок не нашли — logger.warning(...): предупредить в лог, что «тип объекта будет заменён на имя». Это мягкая деградация, а не падение.
+_columns_cache[model] = cols — запомнили и вернули.
+Зачем вообще так? Потому что ORM-модель может «обещать» колонку, которой нет (случай с type/cat_name выше). Файл опирается на факты, а не на обещания.
+
+Работа с алиасами
+python
+def _table_ref(tbl) -> str:
+    info = sa_inspect(tbl)
+    alias = getattr(info, "name", None)
+    if not alias or alias == tbl.__table__.name:
+        return tbl.__table__.name
+    return alias
+Алиас — это короткое имя таблицы внутри одного SQL-запроса (например, t вместо _poi_osm_point). Функция возвращает правильное имя:
+
+sa_inspect(tbl) — «посмотри, что за объект мне передали»;
+если это алиас — вернёт его имя (t), если обычная таблица — её настоящее имя.
+Комментарий объясняет ловушку: getattr(tbl, 'name') нельзя — на алиасе он вернёт не строку «t», а инструментированный атрибут модели name (то самое поле «название объекта»!). Классическая ловушка SQLAlchemy.
+
+python
+def _col(tbl, name: str):
+    try:
+        return tbl.__table__.c[name]
+    except KeyError:
+        return literal_column(f"{_table_ref(tbl)}.{name}")
+Получить колонку: если модель её объявляет — берём из маппинга; если нет (у OSM-таблиц в БД есть колонки amenity, leisure и т. д., которых нет в модели) — собираем SQL-фрагмент вручную: t.amenity.
+
+Откуда брать «тип объекта»
+python
+def type_expr(tbl, columns: set[str]):
+    if "type" in columns:
+        return _col(tbl, "type")
+    if "cat_name" in columns:
+        return _col(tbl, "cat_name")
+    cats = [_col(tbl, c) for c in OSM_CATEGORY_COLUMNS if c in columns]
+    if cats:
+        return func.coalesce(*cats)
+    if "osm_type" in columns:
+        return _col(tbl, "osm_type")
+    return None
+Приоритет, построчно:
+
+Есть колонка type — берем её (OSM-таблицы).
+Есть cat_name — берём её (Foursquare).
+Иначе собираем coalesce(amenity, leisure, tourism, ...) — «верни первое непустое из тегов» (для нестандартных таблиц).
+Есть osm_type — это «node/way», не категория, но лучше, чем ничего.
+Ничего нет — None, тип вычислить нельзя.
+python
+def _overture_type(tbl): ...
+def _overture_name(tbl): ...
+Специфические правила для таблицы Overture (её в проекте пока нет, но поддержка заготовлена): тип — из basic_cat, а если пусто — из JSONB-колонки categories оператором ->>'primary' (это SQL-синтаксис «достань поле primary из JSON»). Имя — из names_pri, запасное — brand.
+
+python
+_TABLE_EXPRS: dict[str, dict] = {
+    "_poi_overture_point": {"type": _overture_type, "name": _overture_name},
+    "_poi_fsq_point": {"dedup_fid": True},
+}
+Реестр «нестандартных» таблиц. Вместо кучи if внутри главного запроса — словарь исключений. Добавить новую странную таблицу = дописать строчку сюда, не трогая логику поиска.
+
+Главный запрос: радиальный поиск
+python
+async def nearby_stmt(session, model, lat, lon, radius_m, limit):
+Принимает: сессию (из database.py), модель (из models.py), точку поиска, радиус, лимит. Возвращает не данные, а SQL-запрос — его выполнят роутеры.
+
+python
+    columns = await table_columns(session, model)
+    tbl = aliased(model, name="t")
+Сначала узнаём реальные колонки; затем даём таблице короткий псевдоним t — чтобы SQL-запросы были читаемыми.
+
+python
+    point = func.ST_SetSRID(func.ST_MakePoint(lon, lat), SRID)
+Строим точку поиска: «сделай точку из (долгота, широта)» → «подпиши ей систему координат 4326». Обратите внимание: в PostGIS долгота идёт первой, поэтому MakePoint(lon, lat) — не опечатка.
+
+python
+    geom_geog = cast(tbl.geom, Geography())
+    point_geog = cast(point, Geography())
+Ключевой момент всего проекта. У PostGIS два гео-типа:
+
+Geometry — считает расстояния в градусах (для человека бессмысленно: «0.004 градуса» — это сколько метров?);
+Geography — считает в метрах по форме Земли.
+Приведение делается без указания типа (Geography() без "POINT") — иначе PostgreSQL выдал бы ошибку «Geometry type does not match column type» на таблицах, где лежат и POINT, и MULTIPOINT.
+
+python
+    distance_m = func.ST_Distance(geom_geog, point_geog).label("distance_m")
+Расстояние в метрах от каждой строки до точки поиска. label — дать колонке имя в результате.
+
+python
+    extra = _TABLE_EXPRS.get(model.__tablename__, {})
+    if "type" in extra:
+        t_expr = extra["type"](tbl)
+    else:
+        t_expr = type_expr(tbl, columns)
+Если для этой таблицы есть особое правило типа — применяем его; иначе — общий type_expr. Аналогично для имени.
+
+python
+    stmt = (
+        select(
+            tbl.fid,
+            func.ST_Y(func.ST_Centroid(tbl.geom)).label("lat"),
+            func.ST_X(func.ST_Centroid(tbl.geom)).label("lon"),
+            func.coalesce(name_expr, "—").label("name"),
+            func.coalesce(t_expr, "—").label("type"),
+            distance_m,
+        )
+        .where(func.ST_DWithin(geom_geog, point_geog, radius_m))
+    )
+Сам запрос. Разберём:
+
+ST_Centroid(...) → ST_Y/ST_X — центроид «схлопывает» MULTIPOINT в одну точку, а ST_Y/ST_X принимают только POINT. Без центроида — падение «Argument to ST_Y() must have type POINT».
+coalesce(name, '—') — если имени нет, вместо NULL в ответ уедет прочерк.
+WHERE ST_DWithin(..., radius_m) — «оставь только то, что внутри радиуса» (в метрах, потому что geography).
+python
+    if "dedup_fid" in extra:
+        inner = stmt.distinct(tbl.fid).order_by(tbl.fid, distance_m.asc()).subquery()
+        return select(inner).order_by(inner.c.distance_m.asc()).limit(limit)
+
+    return stmt.order_by(distance_m.asc()).limit(limit)
+Ветвление для Foursquare: там один объект хранится в нескольких строках (по строке на каждую категорию). DISTINCT ON (fid) схлопывает дубли — оставляет для каждого объекта ближайшую к точке строку (отсюда order_by(fid, distance.asc()): SQL требует, чтобы сортировка начиналась с колонки DISTINCT ON). Затем внешний запрос сортирует итог по расстоянию и обрезает лимитом. Для обычных таблиц — просто сортировка по расстоянию и лимит.
+
+Взаимодействие: вызывается из routers/layers.py и routers/poi.py; зависит от models.py и сессий database.py.
+
+4. schemas.py — бракер на входе
+Pydantic-схемы описывают, как выглядят данные, приходящие в API и уходящие из него. FastAPI проверяет их автоматически — до того, как код эндпоинта начнёт выполняться.
+
+python
+POI_TYPES = Literal["other", "sight", "park", "museum"]
+«Белый список» категорий. Literal читается как «только одно из этих значений». Прислал клиент type: "бункер" — FastAPI сам вернёт ошибку 422, код бэкенда не выполнится. Список продублирован в <select> на фронтенде — контракт согласован с двух сторон.
+
+python
+class POICreate(BaseModel):
+    name: str | None = Field(None, max_length=255)
+    type: POI_TYPES = "other"
+    lat: float = Field(ge=-90, le=90, ...)
+    lon: float = Field(ge=-180, le=180, ...)
+Тело создания точки: имя можно не присылать; тип со значением по умолчанию; координаты с жёсткими границами (широкота физически не может выйти за ±90). Field(ge=-90, le=90) читается как «больше либо равно −90, меньше либо равно 90».
+
+python
+class POIUpdate(BaseModel):
+    name: str | None = ...
+    type: POI_TYPES | None = None
+    lat: float | None = ...
+    lon: float | None = ...
+Тело частичного обновления: все поля необязательные. Пришлёшь только имя — поменяется только имя. Проверку «lat и lon только парой» схема не делает — это работа эндпоинта (увидим в routers/poi.py).
+
+python
+class POIOut(BaseModel):
+    id: int
+    lat: float
+    lon: float
+    name: str | None
+    type: str | None = "other"
+
+    model_config = ConfigDict(from_attributes=True)
+Форма ответа. from_attributes=True — разрешение собирать объект не только из словаря, но и из атрибутов Python-объекта (ORM-строки из базы).
+
+python
+class POIListOut(BaseModel):
+    items: list[POIOut]
+    count: int
+Обёртка списка: точки + фактическое число на странице (клиенту не надо пересчитывать длину массива).
+
+python
+class UserCreate(BaseModel):
+    email: str = Field(max_length=255)
+    password: str = Field(min_length=8, max_length=128)
+Одна и та же схема для регистрации и логина. Пароль короче 8 символов не пройдёт.
+
+python
+class TokenOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+Ответ логина: строка-токен + стандартная пометка «bearer».
+
+Взаимодействие: обе импортируют routers/poi.py (POI-схемы) и routers/auth.py (User-схемы).
+
+5. security.py — кассир с браслетами
+python
+load_dotenv()
+Читает файл .env из корня проекта и «вливает» его содержимое в переменные окружения. Порядок важен — вызов стоит до строки с SECRET_KEY, иначе фолбэк сработал бы раньше, чем файл прочитается.
+
+python
+SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-change-me")
+ALGORITHM = "HS256"
+TOKEN_TTL = timedelta(hours=12)
+Секрет для подписи токенов. В разработке — запасной; в продакшене должен задаваться через окружение (иначе любой, кто увидит дефолт, сможет подделывать токены).
+HS256 — алгоритм подписи (симметричный: тем же ключом и подписываем, и проверяем).
+TOKEN_TTL — «time to live», срок жизни токена: 12 часов.
+python
+def hash_password(password: str) -> str:
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+Превращает пароль в необратимую «кашу» для хранения в базе. gensalt() добавляет случайную соль — два одинаковых пароля дадут разные хэши, поэтому по базе нельзя понять, у кого пароли совпадают.
+
+python
+def verify_password(password: str, password_hash: str) -> bool:
+    return bcrypt.checkpw(password.encode(), password_hash.encode())
+Проверка при логине: bcrypt берёт сохранённый хэш, извлекает из него соль, хэширует введённый пароль с той же солью и сравнивает. Совпало — пароль верный.
+
+python
+def create_token(user_id: int) -> str:
+    payload = {"sub": str(user_id), "exp": datetime.now(timezone.utc) + TOKEN_TTL}
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+JWT-токен — это строка из трёх частей: заголовок.полезная_нагрузка.подпись. В нагрузку кладём:
+
+sub — «subject», кому выдан токен (id пользователя; JWT требует строку — потому str());
+exp — когда истечёт: текущее время UTC + 12 часов.
+Затем строка подписывается секретным ключом. Подпись — это то, что делает токен доверенным: без ключа её нельзя подделать.
+
+python
+def decode_token(token: str) -> int:
+    payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+    return int(payload["sub"])
+Обратно: проверить подпись, проверить срок (exp библиотека проверяет сама), достать id. Если подпись неверна или токен просрочен — бросит исключение, и вызывающий код обязан его перехватить (это делает routers/auth.py).
+
+Взаимодействие: используется только routers/auth.py.
+
+6. routers/auth.py — регистрация, вход, проверка браслетов
+python
+router = APIRouter(prefix="/api/auth", tags=["Auth"])
+Все пути этого файла получат приставку /api/auth. tags — группировка в авто-документации FastAPI (доступна на /docs).
+
+python
+bearer = HTTPBearer(auto_error=False)
+«Схема Bearer» — способ передавать токен: заголовок Authorization: Bearer <токен>. auto_error=False — тонкость: без флага отсутствие заголовка давало бы ошибку 403 ещё до эндпоинта. С флагом «нет заголовка» = «просто аноним», что и позволяет сделать мягкую зависимость ниже.
+
+Регистрация
+python
+@router.post("/register", status_code=201)
+async def register(data: UserCreate, session: AsyncSession = Depends(get_session)):
+status_code=201 — «Created», правильный код для успешного создания по REST-конвенции (200 — просто «ок»).
+data: UserCreate — FastAPI сам провалидирует тело запроса по схеме из schemas.py.
+Depends(get_session) — FastAPI сам вызовет get_session из database.py и передаст готовую сессию.
+python
+    exists = await session.scalar(select(User).where(User.email == data.email))
+    if exists:
+        raise HTTPException(409, "Пользователь с таким email уже есть")
+session.scalar(...) — «выполни запрос и верни первую ячейку» (найден пользователь или None). Повторный email — 409 «Conflict»: конфликт с уже существующим ресурсом.
+
+python
+    user = User(email=data.email, password_hash=hash_password(data.password))
+    session.add(user)
+    await session.commit()
+    await session.refresh(user)
+Создали объект, добавили в сессию (пока только «в кармане»), сохранили в базу (commit), перечитали — теперь у объекта есть настоящий id из базы.
+
+Логин
+python
+@router.post("/login", response_model=TokenOut)
+response_model — обещание: «ответ будет вида TokenOut». FastAPI проверит это за вас.
+
+python
+    user = await session.scalar(select(User).where(User.email == data.email))
+    if user is None:
+        raise HTTPException(401, "Неверный email или пароль")
+    if not verify_password(data.password, user.password_hash):
+        raise HTTPException(401, "Неверный email или пароль")
+Оба случая — одинаковый ответ. Это сознательно: если бы «нет такого email» и «неверный пароль» отвечались по-разному, злоумышленник мог бы перебором выяснять, какие email зарегистрированы.
+
+python
+    return TokenOut(access_token=create_token(user.id))
+Пароль сошёлся — выдаём браслет (токен из security.py).
+
+Две зависимости авторизации
+python
+async def get_current_user(cred=Depends(bearer), session=Depends(get_session)) -> User | None:
+    if cred is None:
+        return None
+    try:
+        user_id = decode_token(cred.credentials)
+    except Exception:
+        raise HTTPException(401, "Недействительный токен")
+    return await session.get(User, user_id)
+Мягкая: нет заголовка → аноним (None); заголовок есть, но токен кривой или просроченный → 401 (клиент явно притворился авторизованным); токен хороший → объект пользователя.
+
+python
+async def require_user(user: User | None = Depends(get_current_user)) -> User:
+    if user is None:
+        raise HTTPException(401, "Требуется авторизация")
+    return user
+Жёсткая: построена поверх мягкой. Зависимости FastAPI могут вкладываться друг в друга — «сначала узнай, кто это (мягкая), потом реши, пускаем ли (жёсткая)». Жёсткая используется во всех мутациях routers/poi.py.
+
+7. routers/layers.py — витрина справочников
+python
+LAYERS: dict[str, type] = {
+    "poi_fsq_point": PoiFsqPoint,
+    "poi_osm_point": PoiOsmPoint,
+    "poi_osm_polygon": PoiOsmPolygon,
+}
+Реестр «имя слоя из URL → модель». Приём «словарь вместо if-ов»: один эндпоинт обслуживает три таблицы. Добавить новый слой — дописать строчку сюда и модель в models.py; эндпоинт не меняется.
+
+python
+LimitParam = Annotated[int, Query(ge=1, le=LIMIT_MAX, ...)]
+Переиспользуемая валидация лимита. Комментарий объясняет тонкость FastAPI: дефолт нельзя задать внутри Annotated[...] — он задаётся в самом эндпоинте через = LIMIT_DEFAULT.
+
+parse_bbox
+python
+def parse_bbox(raw: str) -> BoundingBox:
+    parts = raw.split(",")
+    if len(parts) != 4:
+        raise HTTPException(400, ...)
+    try:
+        min_lon, min_lat, max_lon, max_lat = map(float, parts)
+    except ValueError:
+        raise HTTPException(400, ...)
+bbox — прямоугольник видимой области карты: «запад, юг, восток, север». Проверяем: ровно 4 части, все числа, в допустимых диапазонах, и «минимумы не больше максимумов» (иначе прямоугольник вывернут наизнанку). Каждый провал — внятный ответ 400.
+
+Отдача слоя как GeoJSON
+python
+@router.get("/{layer}")
+async def get_layer_geojson(layer, bbox=None, limit=LIMIT_DEFAULT, session=Depends(get_session)):
+    model = LAYERS.get(layer)
+    if model is None:
+        raise HTTPException(404, f"Слой '{layer}' не найден")
+Сначала находим модель. Нет в реестре — 404.
+
+python
+    columns = await table_columns(session, model)
+    tbl = aliased(model, name="t")
+    stmt = select(
+        tbl.fid,
+        func.ST_AsGeoJSON(tbl.geom, 6).label("geometry"),
+        _properties_expr(tbl, columns).label("properties"),
+    ).limit(limit)
+table_columns из queries.py — узнаём реальные колонки.
+ST_AsGeoJSON(geom, 6) — база сама сериализует геометрию в текст GeoJSON (6 — знаков после запятой, точность около сантиметра). Python не возится с координатами — это и быстрее, и меньше кода.
+_properties_expr собирает свойства фичи в JSON через jsonb_build_object: {"name": ..., "type": ...}. Если тип вычислить нельзя — только имя.
+python
+    if bbox:
+        min_lon, min_lat, max_lon, max_lat = parse_bbox(bbox)
+        envelope = func.ST_MakeEnvelope(min_lon, min_lat, max_lon, max_lat, SRID)
+        stmt = stmt.where(tbl.geom.op("&&")(envelope))
+Фильтр по видимой области. Оператор && — «пересекаются ли ограничивающие рамки». Это грубая проверка, но индексируемая: PostGIS-индекс её умеет, поэтому быстро. Для отрисовки на карте грубости достаточно.
+
+python
+    rows = (await session.execute(stmt)).all()
+    ...
+    body = build_feature_collection(rows, limit)
+    return Response(content=json.dumps(body, ensure_ascii=False, separators=(",", ":")),
+                    media_type="application/geo+json")
+Выполнили запрос через сессию.
+build_feature_collection собирает словарь: {"type": "FeatureCollection", "features": [...], "count": ..., "truncated": ...}. Флаг truncated («обрезано») True, если ответ упёрся в лимит.
+separators=(",", ":") — компактный JSON без пробелов (меньше трафика), ensure_ascii=False — не экранировать кириллицу.
+media_type="application/geo+json" — правильный MIME-тип для GeoJSON.
+Радиальный поиск по слою
+python
+@router.get("/{layer}/nearby")
+Простая обёртка: находим модель, отдаём её в nearby_stmt из queries.py, выполняем и заворачиваем строки в список словарей с округлённым distance_m (чтобы в ответе было «374», а не «374.21982...»).
+
+8. routers/poi.py — работа с точками пользователя
+python
+DEFAULT_POI_TYPE = "other"
+Константа «категория по умолчанию», в единственном экземпляре — чтобы значение не разъехалось по файлу.
+
+Список точек с пагинацией
+python
+@router.get("")
+async def get_pois(poi_type=Query(None, alias="type"), limit=..., offset=...):
+alias="type" — в URL параметр называется type, а в Python — poi_type (слово type в Python занято встроенным именем; алиас обходит конфликт).
+
+python
+    stmt = select(
+        UserPoi.fid,
+        func.ST_Y(geo_func.ST_PointOnSurface(UserPoi.geom)).label("lat"),
+        func.ST_X(geo_func.ST_PointOnSurface(UserPoi.geom)).label("lon"),
+        UserPoi.name,
+        UserPoi.type,
+    ).order_by(UserPoi.fid).limit(limit).offset(offset)
+ST_PointOnSurface — «точка внутри фигуры». Для MULTIPOINT это просто точка, для полигонов — точка внутри контура. Универсальный способ достать координаты.
+order_by(fid) + limit + offset — стабильная пагинация: страницы не «перескакивают», потому что порядок всегда один и тот же.
+python
+    if poi_type:
+        stmt = stmt.where(UserPoi.type == poi_type)
+Фильтр добавляется к запросу только если запрошен — так и делаются «необязательные условия» в SQLAlchemy.
+
+Поиск рядом
+python
+@router.get("/nearby")
+async def get_pois_nearby(...):
+    stmt = nearby_stmt(UserPoi, lat, lon, radius_m, limit)
+Комментарий к декоратору — важный: эндпоинт объявлен до /{fid}, иначе FastAPI принял бы «nearby» за id точки. В FastAPI порядок объявления маршрутов с одинаковым шаблоном имеет значение.
+
+Всё гео-дело — в nearby_stmt из queries.py; роутер лишь заворачивает результат.
+
+Слой своих точек
+python
+    tbl = aliased(UserPoi, name="t")
+    stmt = select(
+        tbl.fid,
+        func.ST_AsGeoJSON(tbl.geom, 6).label("geometry"),
+        func.to_jsonb(literal_column('"t"')).op("-")("geom").op("-")("fid").label("properties"),
+    )
+Самая хитрая строка файла. to_jsonb(t) превращает всю строку в JSON, а .op("-")("geom") — вычитание ключа из JSON: «весь объект минус геометрия минус id = всё остальное в properties». Бонус: если в таблице появятся новые колонки, они автоматически попадут в ответ без правки кода.
+
+python
+    total = await session.scalar(select(func.count()).select_from(UserPoi))
+    if not rows and total:
+        logger.info(...)
+Диагностика: если записей в таблице много, а вернулось ноль — почти наверняка геометрия лежит не в SRID 4326, и bbox/ST_DWithin «молча» не находят пересечений. Лог подсказывает, куда смотреть.
+
+Создание, правка, удаление
+python
+@router.post("", response_model=POIOut, status_code=201)
+async def add_poi(poi: POICreate, user: User = Depends(require_user), session=Depends(get_session)):
+    obj = UserPoi(
+        name=poi.name,
+        type=poi.type or DEFAULT_POI_TYPE,
+        owner_id=user.id,
+        geom=geo_func.ST_Multi(
+            geo_func.ST_SetSRID(geo_func.ST_MakePoint(poi.lon, poi.lat), SRID)
+        ),
+    )
+Геометрия собирается вложенными SQL-функциями, изнутри наружу: ST_MakePoint (сделать точку; долгота первая!) → ST_SetSRID (подписать систему координат) → ST_Multi (обернуть в MULTIPOINT, чтобы совпасть с типом колонки). Обратите внимание на user: User = Depends(require_user) — аноним сюда не дойдёт: жёсткая зависимость из routers/auth.py отобьёт его кодом 401 ещё до тела функции.
+
+python
+    session.add(obj)
+    await session.commit()
+    await session.refresh(obj)
+Добавить → сохранить → перечитать (у объекта появится настоящий fid из базы).
+
+python
+@router.patch("/{fid}")
+async def update_poi(fid, data: POIUpdate, user=Depends(require_user), session=...):
+    obj = await session.scalar(
+        select(UserPoi).where(UserPoi.fid == fid, UserPoi.owner_id == user.id)
+    )
+    if obj is None:
+        raise HTTPException(404, "Точка не найдена")
+Проверка владения прямо в WHERE. Ищем не просто «точку с fid», а «точку с fid и мою». Чужая точка и несуществующая дают одинаковый 404 — нельзя «прощупать» чужие идентификаторы.
+
+python
+    fields = data.model_dump(exclude_unset=True)
+    lat, lon = fields.pop("lat", None), fields.pop("lon", None)
+
+    if (lat is None) != (lon is None):
+        raise HTTPException(400, "Для изменения координат передайте lat и lon вместе")
+exclude_unset=True — в словарь попадут только реально присланные поля (не все по умолчанию).
+(lat is None) != (lon is None) — «ровно одна из координат прислана» — ошибка 400. Иначе точка «телепортировалась» бы наполовину.
+Если обе присланы — геометрия пересобирается той же цепочкой, что и в POST.
+Остальные поля применяются через setattr в цикле.
+python
+@router.delete("/{fid}", status_code=204)
+204 — «No Content»: успешное удаление, тело ответа пустое по REST-конвенции. Логика владения — та же, что в PATCH.
+
+Взаимодействие: импортирует database, models, queries, schemas, require_user из routers/auth.py — здесь сходятся почти все модули проекта.
+
+9. static/index.html — пульт управления
+HTML-разметка задаёт экран: <div id="map"> (само полотно карты) и панель управления (вход, чекбоксы слоёв, формы). CSS отвечает за вид. Интересные места разметки:
+
+html
+<!-- Кнопка обязана стоять ПОСЛЕ панели: CSS-селектор
+     .panel.collapsed ~ .panel-toggle работает только для
+     последующих соседей -->
+<button class="panel-toggle" id="btn_open_panel">☰</button>
+Комментарий честно объясняет трюк: селектор ~ в CSS выбирает только следующих братьев. Кнопка «развернуть панель» должна идти за панелью в разметке, иначе не появится.
+
+Теперь JavaScript — по смысловым блокам.
+
+Всплывающие уведомления
+js
+function toast(message, kind = 'info', ms = 3500) {
+    const el = document.createElement('div');
+    el.className = 'toast ' + kind;
+    el.textContent = message;
+    document.getElementById('toasts').appendChild(el);
+    setTimeout(() => el.remove(), ms);
+}
+Создаём div с классом цвета (ok/err/info), добавляем на страницу, через 3,5 секунды удаляем. Вместо статической строки статуса — очередь всплывашек внизу экрана.
+
+Авторизация
+js
+const getToken = () => localStorage.getItem('token') || '';
+function authHeaders(extra = {}) {
+    const h = { 'Content-Type': 'application/json', ...extra };
+    if (getToken()) h.Authorization = 'Bearer ' + getToken();
+    return h;
+}
+localStorage — хранилище браузера, переживающее перезагрузку страницы. Токен лежит там.
+authHeaders прикладывает токен к каждому запросу: если есть — добавляется заголовок Authorization: Bearer ... (это ожидает bearer = HTTPBearer(...) на бэкенде).
+Карта и стили точек
+js
+const map = L.map('map').setView([54.7104, 20.4522], 12);
+L — глобальный объект Leaflet. 54.7104, 20.4522 — центр Калининграда: справочные данные лежат там. Но карта автоподгонится под реальные данные при первой загрузке слоя (см. fitBounds ниже), поэтому стартовый вид — лишь страховка.
+
+js
+const COLORS = { sight: '#e74c3c', park: '#2ecc71', museum: '#9b59b6', other: '#3498db' };
+function pointStyle(f) {
+    const c = COLORS[f.properties?.type] || COLORS.other;
+    return { radius: 6, color: c, fillColor: c, fillOpacity: 0.8, weight: 1 };
+}
+Цвет кружка по категории точки; незнакомая категория — синяя (|| COLORS.other — «если слева пусто/незнакомо, возьми запасное»).
+
+Конфигурация слоёв — зеркало бэкенда
+js
+const LAYER_CFG = {
+    osm:  { url: '/api/layers/poi_osm_point',  ... clustered: true },
+    fsq:  { url: '/api/layers/poi_fsq_point',  ... clustered: true },
+    poly: { url: '/api/layers/poi_osm_polygon',... clustered: false },
+    user: { url: '/api/pois/pois-geojson',     ... clustered: true },
+};
+Слои обязательно повторяют реестр LAYERS из routers/layers.py и эндпоинты routers/poi.py. Это «ручная синхронизация»: добавишь слой на бэкенде — добавь и сюда. clustered: true — точки собираются в кластеры (кружки с числом, пока не приблизишь).
+
+js
+function layerFor(key) {
+    if (!state[key]) {
+        const cfg = LAYER_CFG[key];
+        const group = cfg.clustered ? L.markerClusterGroup(...) : L.layerGroup();
+        state[key] = { group };
+    }
+    return state[key];
+}
+Ленивое создание группы: первый вызов — создаёт и запоминает в state, последующие — возвращают то же самое. Комментарий выше объясняет, почему группа создаётся сразу, а маркеры — только после получения данных (иначе кластерная группа «глохнет» и слой молча не отображается).
+
+Главная функция загрузки слоя
+js
+async function refreshLayer(key) {
+    const { group } = layerFor(key);
+    const params = new URLSearchParams({ bbox: currentBbox(), limit: 5000 });
+    const resp = await fetch(`${LAYER_CFG[key].url}?${params}`, { headers: authHeaders() });
+currentBbox() — «что сейчас видно на экране» в виде west,south,east,north — ровно тот формат, который ждёт parse_bbox на бэкенде.
+fetch(...) — сам HTTP-запрос. Уходит в get_layer_geojson или get_pois_geojson.
+js
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const geojson = await resp.json();
+Не-200 — ошибка; иначе парсим JSON.
+
+js
+    group.clearLayers();
+Стереть старые маркеры — данные перезагружаются целиком (это простая, но надёжная стратегия для нескольких тысяч объектов).
+
+js
+    geo = L.geoJSON(
+        { type: 'FeatureCollection', features: flattenFeatures(geojson.features || []) },
+        LAYER_CFG[key].options
+    );
+flattenFeatures — то самое разворачивание MultiPoint в отдельные точки (чтобы попапы работали). Затем Leaflet строит маркеры по GeoJSON, применяя стили из конфига.
+
+js
+    layers.forEach(layer => group.addLayer(layer));
+Маркеры добавляются по одному — кластерная группа корректно обрабатывает только точечные добавления, вложенные группы она игнорирует.
+
+js
+    if (layers.length && !state[key].fitted && key !== 'poly') {
+        state[key].fitted = true;
+        if (!Object.keys(state).some(k => k !== key && state[k].fitted)) {
+            map.fitBounds(geo.getBounds().pad(0.15));
+        }
+    }
+Автоподгонка вида: один раз, по первому успешно загруженному точечному слою, карта растягивается под реальный охват данных (с отступом 15%).
+
+Обновление слоёв при движении карты
+js
+let reloadTimer = null;
+map.on('moveend', () => {
+    clearTimeout(reloadTimer);
+    reloadTimer = setTimeout(() => { ... refreshLayer(key) ... }, 500);
+});
+moveend срабатывает после каждого перетаскивания. Без троттлинга пользователь, быстро таскающий карту, засыпал бы сервер запросами. С ним — за 500 мс накапливается только последний сдвиг, и перезагружаются лишь включённые слои (проверка checked).
+
+Добавление точки с превью
+js
+btnAdd.addEventListener('click', () => {
+    if (!requireAuth()) return;
+    pendingPoint = !pendingPoint;
+    btnAdd.textContent = pendingPoint ? 'Отменить выбор места' : 'Кликнуть по карте → добавить';
+    document.getElementById('map').style.cursor = pendingPoint ? 'crosshair' : '';
+});
+Кнопка — переключатель режима. Без токена — тост «Сначала войдите» и ничего не происходит.
+
+js
+map.on('mousemove', e => {
+    if (!pendingPoint) return;
+    if (!previewMarker) {
+        previewMarker = L.marker(e.latlng, {
+            icon: L.divIcon({ html: '<div id="pending-marker"></div>', ... }),
+            interactive: false
+        }).addTo(map);
+    } else {
+        previewMarker.setLatLng(e.latlng);
+    }
+});
+Пока режим включён, пульсирующий маркер (анимация pulse из CSS) ездит за курсором — пользователь видит, куда встанет точка.
+
+js
+map.on('click', async e => {
+    if (!pendingPoint) return;
+    pendingPoint = false;
+    ...
+    const resp = await fetch('/api/pois', {
+        method: 'POST', headers: authHeaders(),
+        body: JSON.stringify({ name, lat: e.latlng.lat, lon: e.latlng.lng, type })
+    });
+Клик по карте в режиме добавления → POST /api/pois → попадает в add_poi в routers/poi.py (с обязательной авторизацией). Поле type берётся из <select> — его значения совпадают с POI_TYPES из schemas.py.
+
+Правка и удаление через попап
+js
+function userPopup(f, layer) {
+    layer.bindPopup(popupHtml(f) +
+        (f.id ? `<br><button data-edit="${f.id}">Изменить</button>
+                <button data-del="${f.id}">Удалить</button>` : ''));
+}
+Только у точек пользователя в попапе есть кнопки; id зашивается в атрибуты data-edit/data-del.
+
+js
+map.on('popupopen', e => {
+    const edit = el.querySelector('[data-edit]');
+    const del = el.querySelector('[data-del]');
+    if (edit) edit.onclick = () => openEditModal(+edit.dataset.edit);
+    if (del) del.onclick = () => deletePoi(+del.dataset.del);
+});
+Обработчики навешиваются в момент открытия попапа — раньше кнопок физически не существует, они рождаются вместе с попапом. PATCH/DELETE уходят на бэкенд и после успеха перезагружают слой user.
+
+Поиск рядом
+js
+const url = layerKey === 'user' ? '/api/pois/nearby' : `/api/layers/${layerKey}/nearby`;
+Выбор эндпоинта по выбранному слою: «Мои точки» — один роутер, справочники — другой. Оба, как уже знаем, сходятся в nearby_stmt. Найденное рисуется красными маркерами с расстоянием в попапе.
+
+10. main.py — корневой файл, всё склеивающий
+python
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
+    stream=sys.stdout,
+)
+Настройка логов до импорта остальных модулей (сноска # noqa: E402 — «я знаю, что импорты после кода, так надо»): у библиотек бывает логирование на этапе импорта, и конфигурация должна успеть раньше.
+
+python
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with engine.begin() as conn:
+        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS postgis"))
+        await conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{SCHEMA}"'))
+        await conn.run_sync(
+            Base.metadata.create_all,
+            tables=[User.__table__, UserPoi.__table__],
+        )
+Startup-часть, по строкам:
+
+engine.begin() — открыть соединение в транзакции (всё или ничего).
+Включить расширение PostGIS («IF NOT EXISTS» — не ругаться, если уже включено).
+Создать схему map_app1 (имя из database.py).
+create_all(tables=[User, UserPoi]) — создать только две собственные таблицы. Почему только их: справочники _poi_* уже существуют (их наполняет внешний импорт), и CREATE TABLE для них был бы и не нужен, и опасен (модель не знает всех их колонок).
+Все операции идемпотентны («можно выполнять сколько угодно раз — результат тот же»), поэтому рестарт сервера безопасен.
+
+python
+    yield
+    logger.info("Shutdown: закрываем пул соединений")
+    await engine.dispose()
+yield делит функцию на «до» (старт) и «после» (остановка). При выключении сервера пул соединений аккуратно закрывается — без оборванных линий к базе.
+
+python
+app = FastAPI(title="Map App", lifespan=lifespan)
+app.include_router(auth.router)
+app.include_router(poi.router)
+app.include_router(layers.router)
+Создание приложения и подключение всех трёх роутеров. С этого момента сервер знает все свои маршруты.
+
+python
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    logger.error(... traceback.format_exc() ...)
+    return JSONResponse(status_code=500, ...)
+Сеть безопасности: любое необработанное исключение печатает полный трейсбек в лог. Без этого обработчика Starlette глушит часть ошибок, и вместо причины в консоли остаётся только «Internal Server Error» — а с ним ошибку реально отладить.
+
+python
+@app.get("/")
+async def index():
+    return FileResponse("static/index.html")
+Главная страница: сервер читает файл с диска и отдаёт целиком.
+
+python
+app.mount("/static", StaticFiles(directory="static"), name="static")
+Каталог /static монтируется как раздача файлов (если в нём появятся картинки, стили и т. п.).
+
+11. requirements.txt — список покупок
+Каждая строка — библиотека, которую установит pip install -r requirements.txt:
+
+Пакет	Роль
+fastapi	веб-фреймворк (официант)
+uvicorn[standard]	сервер, запускающий FastAPI
+sqlalchemy[asyncio]	ORM, переводчик в SQL
+greenlet	внутренний механизм async SQLAlchemy
+asyncpg	асинхронный драйвер PostgreSQL
+geoalchemy2	гео-типы и PostGIS-функции в SQLAlchemy
+pydantic>=2	валидация схем
+pyjwt	JWT-токены
+bcrypt	хэширование паролей
+Итоговая карта зависимостей
+text
+main.py ─────────► database.py (engine, SCHEMA)
+   │      └───────► models.py  (реестр таблиц)
+   │      └───────► routers/auth, poi, layers
+   │
+   ▼
+routers/auth ──► database (сессия) ──► models (User) ──► schemas ──► security
+routers/poi ───► database + models + queries + schemas + require_user (из auth)
+routers/layers ► database + models + queries (nearby_stmt, table_columns, type_expr)
+И жизнь одного клика целиком: карта (index.html) → клик → fetch → роутер → схема проверила вход → зависимость проверила токен → queries построил SQL → database провёл его через пул → PostgreSQL сосчитал → роутер завернул ответ → Leaflet нарисовал → тост на экране.
+
+Если хотите, следующим шагом можно пройтись по реальному SQL, который генерирует nearby_stmt, — это самый наглядный способ понять, что именно база делает «под капотом».
+

@@ -1,0 +1,775 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Места интереса: Калининградская область</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css">
+<link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css">
+<style>
+:root {
+--accent: #2563eb;
+--accent-dark: #1d4ed8;
+--danger: #dc2626;
+--bg: #ffffff;
+--text: #1f2937;
+--muted: #6b7280;
+--border: #e5e7eb;
+--radius: 10px;
+--shadow: 0 4px 16px rgba(0,0,0,.12);
+}
+
+* { box-sizing: border-box; }
+
+html, body { margin: 0; padding: 0; height: 100%; font: 14px/1.45 system-ui, sans-serif; color: var(--text); }
+
+#map { height: 100%; }
+
+/* ---------- Панель ---------- */
+.panel {
+position: absolute;
+top: 12px; right: 12px;
+z-index: 1000;
+width: 280px;
+max-height: calc(100% - 24px);
+overflow-y: auto;
+background: var(--bg);
+border-radius: var(--radius);
+box-shadow: var(--shadow);
+padding: 14px;
+transition: transform .25s ease;
+}
+.panel.collapsed { transform: translateX(calc(100% + 16px)); }
+
+.panel-toggle {
+position: absolute;
+top: 12px; right: 12px;
+z-index: 1001;
+width: 38px; height: 38px;
+border: none; border-radius: var(--radius);
+background: var(--bg);
+box-shadow: var(--shadow);
+font-size: 17px; cursor: pointer;
+display: none;
+}
+/* Кнопка работает только когда стоит ПОСЛЕ панели в разметке:
+селектор ~ выбирает лишь последующих соседей */
+.panel.collapsed ~ .panel-toggle { display: block; }
+
+.panel h4 {
+margin: 16px 0 6px;
+font-size: 12px;
+letter-spacing: .06em;
+text-transform: uppercase;
+color: var(--muted);
+}
+.panel h4:first-child { margin-top: 0; }
+
+.panel label { display: flex; align-items: center; gap: 6px; margin: 5px 0; cursor: pointer; }
+.panel input[type=text], .panel input[type=email], .panel input[type=password],
+.panel input[type=number], .panel select {
+width: 100%;
+padding: 7px 9px;
+border: 1px solid var(--border);
+border-radius: 7px;
+font: inherit;
+outline: none;
+}
+.panel input:focus, .panel select:focus { border-color: var(--accent); }
+
+.btn {
+width: 100%;
+margin-top: 8px;
+padding: 8px;
+border: none; border-radius: 7px;
+background: var(--accent);
+color: #fff;
+font: inherit; font-weight: 600;
+cursor: pointer;
+}
+.btn:hover { background: var(--accent-dark); }
+.btn:disabled { background: var(--border); color: var(--muted); cursor: default; }
+.btn.secondary { background: #fff; color: var(--text); border: 1px solid var(--border); }
+.btn.secondary:hover { background: #f3f4f6; }
+.btn.danger { background: var(--danger); }
+
+.user-line {
+display: flex; align-items: center; justify-content: space-between;
+font-size: 13px;
+}
+.user-line .email { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+.logout { border: none; background: none; color: var(--accent); cursor: pointer; padding: 0; }
+
+/* ---------- Итог маршрута ---------- */
+#route_info {
+margin-top: 8px;
+font-size: 17px;
+font-weight: 700;
+color: var(--text);
+background: #f0f6ff;
+border-left: 4px solid var(--accent);
+padding: 8px 10px;
+border-radius: 6px;
+}
+
+/* ---------- Превью точки ---------- */
+#pending-marker {
+width: 14px; height: 14px;
+border-radius: 50%;
+border: 3px solid #f39c12;
+background: rgba(243,156,18,.35);
+pointer-events: none;
+animation: pulse 1.2s infinite;
+}
+@keyframes pulse {
+0%, 100% { transform: scale(1); opacity: 1; }
+50% { transform: scale(1.4); opacity: .7; }
+}
+
+/* ---------- Тосты ---------- */
+#toasts {
+position: absolute;
+bottom: 20px; left: 50%;
+transform: translateX(-50%);
+z-index: 1100;
+display: flex; flex-direction: column; gap: 8px;
+align-items: center;
+}
+.toast {
+padding: 9px 16px;
+border-radius: 8px;
+color: #fff;
+font-size: 13px;
+box-shadow: var(--shadow);
+animation: toast-in .25s ease;
+}
+.toast.ok { background: #16a34a; }
+.toast.err { background: var(--danger); }
+.toast.info { background: #374151; }
+@keyframes toast-in { from { opacity: 0; transform: translateY(8px); } }
+
+/* ---------- Модальное окно ---------- */
+.modal-backdrop {
+position: fixed; inset: 0;
+z-index: 1200;
+background: rgba(0,0,0,.4);
+display: none;
+align-items: center; justify-content: center;
+}
+.modal-backdrop.open { display: flex; }
+.modal {
+width: 320px;
+background: var(--bg);
+border-radius: var(--radius);
+box-shadow: var(--shadow);
+padding: 18px;
+}
+.modal h3 { margin: 0 0 12px; font-size: 16px; }
+.modal-actions { display: flex; gap: 8px; margin-top: 14px; }
+.modal-actions .btn { margin-top: 0; }
+
+/* ---------- Мобильная версия ---------- */
+@media (max-width: 640px) {
+.panel { width: calc(100% - 24px); top: auto; bottom: 12px; max-height: 45%; }
+.panel.collapsed { transform: translateY(calc(100% + 16px)); }
+#toasts { bottom: auto; top: 70px; }
+}
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<div class="panel" id="panel">
+<button class="btn secondary" id="btn_close_panel" style="float:right; width:auto; padding:2px 9px;">×</button>
+
+<h4>Вход</h4>
+<div id="auth_block">
+<input id="auth_email" type="email" placeholder="email">
+<input id="auth_pass" type="password" placeholder="пароль" style="margin-top:6px">
+<button class="btn" id="btn_login">Войти</button>
+<button class="btn secondary" id="btn_register">Зарегистрироваться</button>
+</div>
+<div id="user_block" style="display:none">
+<div class="user-line">
+<span class="email" id="user_email"></span>
+<button class="logout" id="btn_logout">Выйти</button>
+</div>
+</div>
+
+<h4>Слои</h4>
+
+<details class="layer-group" open>
+    <summary>Места интереса</summary>
+    <label><input type="checkbox" id="lyr_osm" checked> Точки (OpenStreetMap)</label>
+    <label><input type="checkbox" id="lyr_fsq"> Точки (Foursquare)</label>
+    <label><input type="checkbox" id="lyr_poly"> Полигоны (OpenStreetMap)</label>
+</details>
+
+<details class="layer-group" open>
+    <summary>Мои данные</summary>
+    <label><input type="checkbox" id="lyr_user" checked> Мои точки</label>
+</details>
+
+<button class="btn secondary" id="btn_locate">Моё местоположение</button>
+
+
+<h4>Добавить точку</h4>
+<input id="poi_name" type="text" placeholder="Название">
+<select id="poi_type" style="margin-top:6px">
+<option value="other">Другое</option>
+<option value="sight">Достопримечательность</option>
+<option value="park">Парк</option>
+<option value="museum">Музей</option>
+</select>
+<button class="btn" id="btn_add">Кликнуть по карте → добавить</button>
+
+<h4>Поиск рядом</h4>
+<select id="near_layer">
+<option value="poi_fsq_point">Foursquare</option>
+<option value="poi_osm_point">OpenStreetMap</option>
+<option value="user">Мои точки</option>
+</select>
+<input id="near_radius" type="number" value="500" min="10" max="50000" style="margin-top:6px">
+<button class="btn secondary" id="btn_near">Найти вокруг центра карты</button>
+
+<h4>Маршрут</h4>
+<select id="route_layer">
+<option value="both">Все сети</option>
+<option value="osm">OpenStreetMap</option>
+</select>
+<select id="route_mode" style="margin-top:6px">
+<option value="walk">Пешком</option>
+<option value="car">На автомобиле</option>
+</select>
+<button class="btn secondary" id="btn_route_a" style="margin-top:6px">Старт: кликните по карте</button>
+<button class="btn secondary" id="btn_route_b" style="margin-top:6px">Финиш: кликните по карте</button>
+<button class="btn" id="btn_route_go" style="margin-top:6px">Проложить маршрут</button>
+<button class="btn secondary" id="btn_route_clear">Сбросить</button>
+<div id="route_info"></div>
+</div>
+
+<!-- Кнопка обязана стоять ПОСЛЕ панели: CSS-селектор
+.panel.collapsed ~ .panel-toggle работает только для
+последующих соседей -->
+<button class="panel-toggle" id="btn_open_panel">☰</button>
+
+<!-- Модальное окно редактирования -->
+<div class="modal-backdrop" id="edit_modal">
+<div class="modal">
+<h3>Редактирование точки</h3>
+<input id="edit_name" type="text" placeholder="Название">
+<select id="edit_type" style="margin-top:8px; width:100%; padding:7px 9px; border:1px solid var(--border); border-radius:7px; font:inherit;">
+<option value="other">Другое</option>
+<option value="sight">Достопримечательность</option>
+<option value="park">Парк</option>
+<option value="museum">Музей</option>
+</select>
+<div class="modal-actions">
+<button class="btn" id="btn_save_edit">Сохранить</button>
+<button class="btn secondary" id="btn_cancel_edit">Отмена</button>
+</div>
+</div>
+</div>
+
+<div id="toasts"></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js"></script>
+<script>
+// ---------- Тосты вместо строки статуса ----------
+function toast(message, kind = 'info', ms = 3500) {
+const el = document.createElement('div');
+el.className = 'toast ' + kind;
+el.textContent = message;
+document.getElementById('toasts').appendChild(el);
+setTimeout(() => el.remove(), ms);
+}
+const err = m => toast(m, 'err');
+
+// ---------- Авторизация ----------
+const getToken = () => localStorage.getItem('token') || '';
+function authHeaders(extra = {}) {
+const h = { 'Content-Type': 'application/json', ...extra };
+if (getToken()) h.Authorization = 'Bearer ' + getToken();
+return h;
+}
+function requireAuth() {
+if (getToken()) return true;
+err('Сначала войдите');
+return false;
+}
+
+// ---------- Карта ----------
+// Стартовый вид подобран под фактический охват данных (Калининград);
+// при первой успешной загрузке слоя вид всё равно автоподгонится
+// под реальные границы через fitBounds — см. refreshLayer.
+const map = L.map('map').setView([54.7104, 20.4522], 12);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+{ maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(map);
+
+const COLORS = { sight: '#e74c3c', park: '#2ecc71', museum: '#9b59b6', other: '#3498db' };
+
+function pointStyle(f) {
+const c = COLORS[f.properties?.type] || COLORS.other;
+return { radius: 6, color: c, fillColor: c, fillOpacity: 0.8, weight: 1 };
+}
+// Фолбэк: если name/type отсутствуют — пробуем cat_name (Foursquare),
+// а при полностью пустых properties показываем их ключи, чтобы
+// расхождение с бэкендом было видно сразу на интерфейсе.
+function popupHtml(f) {
+const p = f.properties || {};
+const title = p.name || p.cat_name || 'Без названия';
+const type = p.type || p.cat_name || (Object.keys(p).length ? Object.keys(p).join(', ') : '—');
+return `<b>${title}</b><br>Тип: ${type}`;
+}
+
+// ИЗМЕНЕНО: единая точка выбора координат. Обрабатывает и клик по карте,
+// и клик прямо по объекту (точка POI, полигон, результат поиска) —
+// раньше клик по объекту перехватывался слоем и до map.on('click')
+// не доходил, поэтому точку было невозможно взять в качестве старта/финиша.
+function pickOnMap(latlng) {
+if (routeMode) {
+map.closePopup();
+setRoutePoint(routeMode, latlng);
+routeMode = null;
+document.getElementById('map').style.cursor = '';
+return true;
+}
+if (pendingPoint) {
+submitNewPoi(latlng);
+return true;
+}
+return false;
+}
+
+// ИЗМЕНЕНО: вешаем выбор точки прямо на слой. Если активен режим
+// старта/финиша или добавления точки — забираем координату и гасим
+// всплытие события; в обычном режиме слой работает как раньше (попап).
+function hookPick(layer) {
+layer.on('click', e => {
+if (pickOnMap(e.latlng)) L.DomEvent.stopPropagation(e);
+});
+}
+
+function bindPopup(f, layer) {
+layer.bindPopup(popupHtml(f));
+hookPick(layer); // ИЗМЕНЕНО
+}
+function userPopup(f, layer) {
+layer.bindPopup(popupHtml(f) +
+(f.id ? `<br><button data-edit="${f.id}">Изменить</button>
+<button data-del="${f.id}">Удалить</button>` : ''));
+hookPick(layer); // ИЗМЕНЕНО
+}
+
+// ---------- Слои ----------
+const LAYER_CFG = {
+osm: { url: '/api/layers/poi_osm_point', label: 'POI (OSM)', clustered: true,
+options: { pointToLayer: (f, ll) => L.circleMarker(ll, pointStyle(f)), onEachFeature: bindPopup } },
+fsq: { url: '/api/layers/poi_fsq_point', label: 'POI (Foursquare)', clustered: true,
+options: { pointToLayer: (f, ll) => L.circleMarker(ll, pointStyle(f)), onEachFeature: bindPopup } },
+poly: { url: '/api/layers/poi_osm_polygon', label: 'Полигоны OSM', clustered: false,
+options: { style: { color: '#8e44ad', weight: 2, fillOpacity: 0.15 }, onEachFeature: bindPopup } },
+user: { url: '/api/pois/pois-geojson', label: 'Мои точки', clustered: true,
+options: { pointToLayer: (f, ll) => L.circleMarker(ll,
+{ radius: 8, color: '#f39c12', fillOpacity: 0.9, weight: 2 }), onEachFeature: userPopup } },
+};
+
+const state = {};
+
+// ВАЖНО: группа создаётся сразу, а L.geoJSON собирается в refreshLayer
+// уже после получения данных. Иначе markerClusterGroup при addLayer()
+// разворачивает пустой LayerGroup в ноль маркеров, больше ничего
+// не слушает — и точечные слои молча не отображаются.
+function layerFor(key) {
+if (!state[key]) {
+const cfg = LAYER_CFG[key];
+const group = cfg.clustered
+? L.markerClusterGroup({ maxClusterRadius: 60, showCoverageOnHover: false })
+: L.layerGroup();
+state[key] = { group };
+}
+return state[key];
+}
+
+function currentBbox() {
+const b = map.getBounds();
+return [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()].join(',');
+}
+
+// Разворачивает MultiPoint в отдельные Point-фичи.
+// Leaflet собирает MultiPoint в один FeatureGroup, попап которого
+// не открывается кликом по точке внутри кластера — поэтому лучше
+// иметь по самостоятельному маркеру на каждую координату.
+function flattenFeatures(features) {
+const out = [];
+for (const f of features) {
+const g = f.geometry;
+if (g && g.type === 'MultiPoint' && Array.isArray(g.coordinates)) {
+for (const c of g.coordinates) {
+out.push({...f, geometry: {type: 'Point', coordinates: c}});
+}
+} else {
+out.push(f);
+}
+}
+return out;
+}
+
+async function refreshLayer(key) {
+const { group } = layerFor(key);
+const params = new URLSearchParams({ bbox: currentBbox(), limit: 5000 });
+const resp = await fetch(`${LAYER_CFG[key].url}?${params}`, { headers: authHeaders() });
+if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+const geojson = await resp.json();
+
+const count = geojson.features?.length ?? 0;
+console.info(`[слой ${key}] объектов: ${count}, bbox: ${params.get('bbox')}, ` +
+`пример координат:`, geojson.features?.[0]?.geometry?.coordinates);
+
+if (geojson.truncated) toast('Показаны не все объекты — приблизьте карту', 'info');
+
+group.clearLayers();
+if (count > 0) {
+let geo;
+try {
+geo = L.geoJSON(
+{ type: 'FeatureCollection', features: flattenFeatures(geojson.features || []) },
+LAYER_CFG[key].options
+);
+} catch (e) {
+console.error(`[слой ${key}] ошибка разбора GeoJSON:`, e, geojson.features[0]);
+throw new Error('сервер вернул некорректный GeoJSON');
+}
+const layers = geo.getLayers();
+if (layers.length === 0) {
+// Фичи есть, но маркеры не создались: обычно геометрия не Point/MultiPoint
+console.warn(`[слой ${key}] фич: ${count}, создано маркеров: 0 — ` +
+`проверьте тип геометрии:`, geojson.features[0]?.geometry);
+}
+// Раскладываем по одному: markerClusterGroup корректно обрабатывает
+// только точечные addLayer, а не вложенные LayerGroup.
+layers.forEach(layer => group.addLayer(layer));
+
+// Один раз подгоняем вид под реальный охват данных (по первому
+// успешно загруженному точечному слою) — стартовый вид карты
+// перестаёт зависеть от того, в каком городе лежит справочник.
+if (layers.length && !state[key].fitted && key !== 'poly') {
+state[key].fitted = true;
+if (!Object.keys(state).some(k => k !== key && state[k].fitted)) {
+map.fitBounds(geo.getBounds().pad(0.15));
+}
+}
+}
+}
+
+async function toggleLayer(key, show) {
+const { group } = layerFor(key);
+if (!show) { map.removeLayer(group); return; }
+if (!map.hasLayer(group)) group.addTo(map);
+try {
+await refreshLayer(key);
+} catch (e) { err('Ошибка загрузки слоя: ' + e.message); }
+}
+
+// Обновление включённых слоёв после перемещения карты
+let reloadTimer = null;
+map.on('moveend', () => {
+clearTimeout(reloadTimer);
+reloadTimer = setTimeout(() => {
+for (const key of Object.keys(LAYER_CFG)) {
+if (document.getElementById('lyr_' + key).checked && map.hasLayer(layerFor(key).group)) {
+refreshLayer(key).catch(e => err('Ошибка: ' + e.message));
+}
+}
+}, 500);
+});
+
+for (const key of Object.keys(LAYER_CFG)) {
+document.getElementById('lyr_' + key).addEventListener('change',
+e => toggleLayer(key, e.target.checked));
+}
+
+// ---------- Геолокация ----------
+document.getElementById('btn_locate').addEventListener('click', () => {
+if (!navigator.geolocation) { err('Геолокация недоступна'); return; }
+navigator.geolocation.getCurrentPosition(
+pos => {
+map.setView([pos.coords.latitude, pos.coords.longitude], 15);
+L.circleMarker([pos.coords.latitude, pos.coords.longitude],
+{ radius: 8, color: '#2563eb', fillOpacity: 0.7 })
+.bindPopup('Вы здесь')
+.addTo(map);
+},
+() => err('Не удалось определить местоположение')
+);
+});
+
+// ---------- Кнопки в попапе «Мои точки» ----------
+let editingFid = null;
+
+map.on('popupopen', e => {
+// ИЗМЕНЕНО: пока пользователь выбирает точку (старт/финиш маршрута
+// или добавление своей точки), атрибутивное окно не нужно —
+// закрываем его сразу, если клик пришёлся на объект с попапом
+if (routeMode || pendingPoint) { map.closePopup(); return; }
+
+const el = e.popup.getElement();
+if (!el) return;
+const edit = el.querySelector('[data-edit]');
+const del = el.querySelector('[data-del]');
+if (edit) edit.onclick = () => openEditModal(+edit.dataset.edit);
+if (del) del.onclick = () => deletePoi(+del.dataset.del);
+});
+
+function openEditModal(fid) {
+editingFid = fid;
+map.closePopup();
+document.getElementById('edit_modal').classList.add('open');
+document.getElementById('edit_name').focus();
+}
+
+document.getElementById('btn_cancel_edit').addEventListener('click', () => {
+document.getElementById('edit_modal').classList.remove('open');
+});
+
+document.getElementById('btn_save_edit').addEventListener('click', async () => {
+if (editingFid === null) return;
+const body = {};
+const name = document.getElementById('edit_name').value;
+const type = document.getElementById('edit_type').value;
+if (name) body.name = name;
+body.type = type;
+
+const resp = await fetch(`/api/pois/${editingFid}`, {
+method: 'PATCH', headers: authHeaders(), body: JSON.stringify(body)
+});
+document.getElementById('edit_modal').classList.remove('open');
+editingFid = null;
+if (!resp.ok) { err('Не удалось сохранить'); return; }
+toast('Сохранено', 'ok');
+await refreshLayer('user');
+});
+
+async function deletePoi(fid) {
+const resp = await fetch(`/api/pois/${fid}`, { method: 'DELETE', headers: authHeaders() });
+if (resp.status === 401) { err('Войдите, чтобы удалять точки'); return; }
+if (!resp.ok) { err('Ошибка удаления'); return; }
+toast('Точка удалена', 'ok');
+await refreshLayer('user');
+}
+
+// ---------- Поиск рядом ----------
+let nearLayerGroup = null;
+
+async function searchNearby() {
+const layerKey = document.getElementById('near_layer').value;
+const radius = +document.getElementById('near_radius').value || 500;
+const c = map.getCenter();
+const url = layerKey === 'user' ? '/api/pois/nearby' : `/api/layers/${layerKey}/nearby`;
+
+const resp = await fetch(`${url}?lat=${c.lat}&lon=${c.lng}&radius_m=${radius}`,
+{ headers: authHeaders() });
+if (!resp.ok) { err('Ошибка поиска'); return; }
+const items = await resp.json();
+
+if (nearLayerGroup) map.removeLayer(nearLayerGroup);
+nearLayerGroup = L.markerClusterGroup({ maxClusterRadius: 40 });
+items.forEach(it => {
+const m = L.circleMarker([it.lat, it.lon], { radius: 7, color: '#c0392b', fillOpacity: 0.6 })
+.bindPopup(`<b>${it.name || '—'}</b><br>${it.distance_m} м`);
+hookPick(m); // ИЗМЕНЕНО: результаты поиска тоже можно брать как старт/финиш
+m.addTo(nearLayerGroup);
+});
+nearLayerGroup.addTo(map);
+toast(`Найдено: ${items.length} в радиусе ${radius} м`, 'ok');
+}
+document.getElementById('btn_near').addEventListener('click', searchNearby);
+
+// ---------- Маршрут ----------
+const routePts = { a: null, b: null };
+const routeMarkers = { a: null, b: null };
+const routeColors = { a: '#16a34a', b: '#dc2626' };
+const routeBtns = {
+a: document.getElementById('btn_route_a'),
+b: document.getElementById('btn_route_b'),
+};
+let routeMode = null;   // какой маркер ждём: 'a' | 'b' | null
+let routeLayer = null;
+
+function setRoutePoint(kind, latlng) {
+routePts[kind] = latlng;
+if (routeMarkers[kind]) map.removeLayer(routeMarkers[kind]);
+routeMarkers[kind] = L.circleMarker(latlng, {
+radius: 7, color: routeColors[kind], fillColor: routeColors[kind],
+fillOpacity: 0.9, weight: 2,
+}).bindPopup(kind === 'a' ? 'Старт' : 'Финиш').addTo(map);
+routeBtns[kind].textContent = (kind === 'a' ? 'Старт' : 'Финиш') + ': ' +
+latlng.lat.toFixed(5) + ', ' + latlng.lng.toFixed(5);
+}
+
+for (const kind of ['a', 'b']) {
+routeBtns[kind].addEventListener('click', () => {
+pendingPoint = false; // гасим режим добавления точки, если он был активен
+routeMode = routeMode === kind ? null : kind;
+document.getElementById('map').style.cursor = routeMode ? 'crosshair' : '';
+});
+}
+
+// ИЗМЕНЕНО: вместо нескольких разрозненных обработчиков — один,
+// который сводит всё к pickOnMap (карта или конкретный объект)
+map.on('click', e => {
+if (pickOnMap(e.latlng)) return;
+if (previewMarker) { map.removeLayer(previewMarker); previewMarker = null; }
+});
+
+async function buildRoute() {
+if (!routePts.a || !routePts.b) { err('Укажите старт и финиш'); return; }
+const layer = document.getElementById('route_layer').value;
+const travel = document.getElementById('route_mode').value;
+const info = document.getElementById('route_info');
+info.textContent = 'Считаем маршрут…';
+const q = new URLSearchParams({
+start_lat: routePts.a.lat, start_lon: routePts.a.lng,
+end_lat: routePts.b.lat, end_lon: routePts.b.lng,
+layer, mode: travel,
+});
+const resp = await fetch('/api/route?' + q);
+if (!resp.ok) {
+info.textContent = '';
+const e = await resp.json().catch(() => ({}));
+err(e.detail || 'Маршрут не построен');
+return;
+}
+const geojson = await resp.json();
+if (routeLayer) map.removeLayer(routeLayer);
+routeLayer = L.geoJSON(geojson, {
+style: { color: '#2563eb', weight: 5, opacity: 0.75, lineCap: 'round' },
+}).addTo(map);
+map.fitBounds(routeLayer.getBounds().pad(0.15));
+const warn = (geojson.snapped_m?.start > 300 || geojson.snapped_m?.end > 300)
+? ' (точка далеко от дороги)' : '';
+const unit = travel === 'car' ? 'на авто' : 'пешком';
+info.textContent = `${(geojson.length_m / 1000).toFixed(2)} км · ` +
+`~${Math.round(geojson.time_min)} мин ${unit}${warn}`;
+}
+
+document.getElementById('btn_route_go').addEventListener('click', buildRoute);
+
+document.getElementById('btn_route_clear').addEventListener('click', () => {
+for (const k of ['a', 'b']) {
+if (routeMarkers[k]) { map.removeLayer(routeMarkers[k]); routeMarkers[k] = null; }
+routePts[k] = null;
+routeBtns[k].textContent =
+k === 'a' ? 'Старт: кликните по карте' : 'Финиш: кликните по карте';
+}
+routeMode = null;
+document.getElementById('map').style.cursor = '';
+if (routeLayer) { map.removeLayer(routeLayer); routeLayer = null; }
+document.getElementById('route_info').textContent = '';
+});
+
+// ---------- Добавление точки с превью ----------
+let pendingPoint = false;
+let previewMarker = null;
+const btnAdd = document.getElementById('btn_add');
+
+btnAdd.addEventListener('click', () => {
+if (!requireAuth()) return;
+pendingPoint = !pendingPoint;
+btnAdd.textContent = pendingPoint ? 'Отменить выбор места' : 'Кликнуть по карте → добавить';
+btnAdd.classList.toggle('secondary', pendingPoint);
+document.getElementById('map').style.cursor = pendingPoint ? 'crosshair' : '';
+});
+
+// Превью под курсором: пользователь видит, куда встанет точка
+map.on('mousemove', e => {
+if (!pendingPoint) return;
+if (!previewMarker) {
+previewMarker = L.marker(e.latlng, {
+icon: L.divIcon({ className: '', html: '<div id="pending-marker"></div>', iconSize: [14, 14] }),
+interactive: false
+}).addTo(map);
+} else {
+previewMarker.setLatLng(e.latlng);
+}
+});
+
+// ИЗМЕНЕНО: сохранение точки вынесено в отдельную функцию,
+// её вызывают и клик по карте, и клик прямо по объекту POI
+async function submitNewPoi(latlng) {
+pendingPoint = false;
+btnAdd.textContent = 'Кликнуть по карте → добавить';
+btnAdd.classList.remove('secondary');
+document.getElementById('map').style.cursor = '';
+if (previewMarker) { map.removeLayer(previewMarker); previewMarker = null; }
+
+const name = document.getElementById('poi_name').value || null;
+const type = document.getElementById('poi_type').value;
+
+const resp = await fetch('/api/pois', {
+method: 'POST', headers: authHeaders(),
+body: JSON.stringify({ name, lat: latlng.lat, lon: latlng.lng, type })
+});
+if (resp.status === 401) { err('Войдите, чтобы добавлять точки'); return; }
+if (!resp.ok) { err('Ошибка сохранения'); return; }
+toast('Точка добавлена', 'ok');
+document.getElementById('poi_name').value = '';
+await refreshLayer('user');
+}
+
+// ---------- Вход / регистрация / выход ----------
+async function doAuth(method) {
+const email = document.getElementById('auth_email').value;
+const password = document.getElementById('auth_pass').value;
+const resp = await fetch('/api/auth/' + method, {
+method: 'POST',
+headers: { 'Content-Type': 'application/json' },
+body: JSON.stringify({ email, password })
+});
+if (!resp.ok) {
+const e = await resp.json().catch(() => ({}));
+err(e.detail || 'Ошибка');
+return;
+}
+const data = await resp.json();
+if (data.access_token) {
+localStorage.setItem('token', data.access_token);
+localStorage.setItem('email', email);
+toast('Вы вошли', 'ok');
+} else {
+toast('Зарегистрирован — теперь войдите', 'info');
+}
+updateAuthUI();
+}
+
+document.getElementById('btn_login').addEventListener('click', () => doAuth('login'));
+document.getElementById('btn_register').addEventListener('click', () => doAuth('register'));
+
+document.getElementById('btn_logout').addEventListener('click', () => {
+localStorage.removeItem('token');
+localStorage.removeItem('email');
+updateAuthUI();
+toast('Вы вышли', 'info');
+});
+
+function updateAuthUI() {
+const logged = !!getToken();
+document.getElementById('auth_block').style.display = logged ? 'none' : 'block';
+document.getElementById('user_block').style.display = logged ? 'block' : 'none';
+document.getElementById('user_email').textContent = logged ? localStorage.getItem('email') : '';
+}
+updateAuthUI();
+
+// ---------- Сворачивание панели ----------
+const panel = document.getElementById('panel');
+document.getElementById('btn_close_panel').addEventListener('click', () => panel.classList.add('collapsed'));
+document.getElementById('btn_open_panel').addEventListener('click', () => panel.classList.remove('collapsed'));
+
+// ---------- Стартовая загрузка ----------
+toggleLayer('osm', true);
+toggleLayer('user', true);
+</script>
+</body>
+</html>

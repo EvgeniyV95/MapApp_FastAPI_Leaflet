@@ -1,0 +1,178 @@
+Руководство пользователя: Map App
+Назначение
+Map App — веб-приложение для работы с точками интереса (POI) на карте:
+
+просмотр справочных слоёв POI из Foursquare и OpenStreetMap (точки и полигоны);
+радиальный поиск «что рядом» с расстояниями в метрах;
+создание, редактирование и удаление собственных точек — с авторизацией и разграничением прав;
+фронтенд с картой Leaflet, кластеризацией маркеров и панелью управления.
+Технологический стек: FastAPI + SQLAlchemy (async) + PostgreSQL/PostGIS, фронтенд — чистый Leaflet без сборки.
+
+
+1. Требования
+Python 3.11+
+PostgreSQL 14+ с расширением PostGIS 3+
+Доступ к импортированным справочникам POI (таблицы _poi-fsq-point, _poi-osm-point, _poi-osm-polygon — их структура формируется внешним скриптом импорта, приложение только читает их)
+Проверить PostGIS:
+
+sql
+CREATE EXTENSION IF NOT EXISTS postgis;
+SELECT postgis_version();
+
+
+2. Установка
+bash
+git clone <репозиторий> && cd map_app
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+
+
+3. Настройка окружения
+Приложение читает две переменные окружения (в dev-режиме есть фолбэки, для продакшена задавать обязательно):
+
+Переменная	Назначение	Пример
+DATABASE_URL	строка подключения PostgreSQL (драйвер asyncpg)	postgresql+asyncpg://app:пароль@localhost:5432/map_app
+SECRET_KEY	секрет для подписи JWT-токенов	длинная случайная строка
+bash
+export DATABASE_URL="postgresql+asyncpg://app:пароль@localhost:5432/map_app"
+export SECRET_KEY="длинная-случайная-строка"
+Внимание: dev-фолбэк SECRET_KEY годится только для локальной разработки — с ним токены предсказуемы.
+
+
+4. Подготовка базы
+Приложение при каждом старте само создаёт свои таблицы (users, user_pois) через CREATE TABLE IF NOT EXISTS — для чистой базы достаточно один раз запустить сервер. Руками нужны только три вещи:
+
+sql
+-- 1. Схема (если ещё нет)
+CREATE SCHEMA IF NOT EXISTS map_app1;
+
+-- 2. Индексы по geography-выражению — без них радиальный поиск сканирует таблицы
+CREATE INDEX IF NOT EXISTS ix_poi_fsq_point_geog
+    ON map_app1."_poi-fsq-point" USING gist ((geom::geography));
+CREATE INDEX IF NOT EXISTS ix_poi_osm_point_geog
+    ON map_app1."_poi-osm-point" USING gist ((geom::geography));
+CREATE INDEX IF NOT EXISTS ix_poi_osm_polygon_geog
+    ON map_app1."_poi-osm-polygon" USING gist ((geom::geography));
+
+-- 3. Если база существовала до появления авторизации — добавить колонку владельца:
+ALTER TABLE map_app1.user_pois
+    ADD COLUMN IF NOT EXISTS owner_id integer REFERENCES map_app1.users(id);
+
+
+5. Запуск
+bash
+uvicorn main:app --reload
+Приложение доступно по адресам:
+
+Адрес	Что там
+http://localhost:8000	интерфейс с картой
+http://localhost:8000/docs	интерактивная документация API (Swagger)
+http://localhost:8000/api/...	эндпоинты
+
+
+6. Работа с интерфейсом
+Слои. Панель справа, чекбоксы: POI (OSM), POI (Foursquare), Полигоны OSM, Мои точки. Слои загружаются только для видимой области карты (bbox) и перезагружаются после перемещения карты. Тысячи точек сворачиваются в кластеры — при зуме раскрываются.
+
+Добавить точку. Введите название, выберите категорию, нажмите «Кликнуть по карте → добавить», затем кликните на карте. Кнопка работает в режиме переключателя: повторное нажатие отменяет ожидание клика. Требуется вход.
+
+Поиск рядом. Выберите слой и радиус (10–50 000 м), нажмите «Найти вокруг центра карты» — найденные объекты показываются красными маркерами с расстоянием в попапе.
+
+Свои точки. Клик по оранжевому маркеру открывает попап с кнопками «Удалить» и «Изменить» (название меняется через запрос). Редактировать и удалять можно только свои точки.
+
+Вход. Блок «Вход» внизу панели: регистрация и вход по email и паролю (от 8 символов). После входа форма скрывается, токен хранится в браузере.
+
+
+7. Справочник API
+Аутентификация
+Метод	Путь	Ответ
+POST /api/auth/register	{"email": "...", "password": "..."}	201, {"id", "email"}; дубликат — 409
+POST /api/auth/login	те же поля	200, {"access_token", "token_type": "bearer"}; иначе 401
+Токен передаётся заголовком Authorization: Bearer <token> во всех мутациях. Срок жизни — 12 часов.
+
+Свои точки
+Метод	Путь	Описание
+GET /api/pois?type=&limit=&offset=	список с пагинацией и фильтром по категории	
+POST /api/pois	создать точку; тело: name, type, lat, lon	
+PATCH /api/pois/{fid}	частичное обновление; координаты — строго парой lat+lon	
+DELETE /api/pois/{fid}	удалить точку; успех — пустой 204	
+GET /api/pois/nearby?lat=&lon=&radius_m=&limit=	радиальный поиск с distance_m	
+GET /api/pois/pois-geojson	слой своих точек в GeoJSON	
+Доступные категории type: other, sight, park, museum.
+
+Слои справочников
+Метод	Путь	Описание
+GET /api/layers/{layer}?bbox=&limit=	GeoJSON-слой; layer ∈ poi_fsq_point, poi_osm_point, poi_osm_polygon	
+GET /api/layers/{layer}/nearby?lat=&lon=&radius_m=&limit=	ближайшие объекты слоя	
+Формат bbox: minLon,minLat,maxLon,maxLat, например 37.60,55.74,37.63,55.76.
+
+Примеры curl
+bash
+# регистрация и вход
+curl -X POST localhost:8000/api/auth/register -H "Content-Type: application/json" \
+  -d '{"email": "user@example.com", "password": "secret123"}'
+TOKEN=$(curl -s -X POST localhost:8000/api/auth/login -H "Content-Type: application/json" \
+  -d '{"email": "user@example.com", "password": "secret123"}' | python -c "import sys,json;print(json.load(sys.stdin)['access_token'])")
+
+# добавить точку
+curl -X POST localhost:8000/api/pois -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Моё кафе", "type": "other", "lat": 55.75, "lon": 37.62}'
+
+# ближайшие POI Foursquare в километре
+curl "localhost:8000/api/layers/poi_fsq_point/nearby?lat=55.75&lon=37.62&radius_m=1000"
+Коды ошибок
+400 — неверный bbox, непарные координаты в PATCH;
+401 — нет или неверный токен при мутации;
+404 — неизвестный слой либо точка чужая/не существует;
+409 — email уже зарегистрирован;
+422 — тело запроса не прошло валидацию Pydantic (координаты вне диапазонов, короткий пароль).
+
+
+8. Структура проекта
+text
+map_app/
+├── main.py            # точка входа: lifespan, роутеры, статика
+├── database.py        # движок, пул соединений, dependency сессии
+├── models.py          # ORM-модели: 4 гео-таблицы + users
+├── schemas.py         # Pydantic-контракт API
+├── queries.py         # общая гео-логика: радиальный поиск
+├── security.py        # bcrypt-пароли, JWT
+├── requirements.txt
+├── routers/
+│   ├── auth.py        # регистрация, вход, зависимости авторизации
+│   ├── poi.py         # свои точки: CRUD + nearby + GeoJSON
+│   └── layers.py      # GeoJSON-слои справочников + nearby
+└── static/
+    └── index.html     # фронтенд: Leaflet, кластеры, панель
+Ключевые места в коде, полезные при доработках:
+
+database.py → get_session — сессия на один запрос с rollback при ошибке;
+queries.py → nearby_stmt — единая реализация радиального поиска для всех таблиц;
+layers.py → LAYERS — реестр «имя слоя → модель»: новый слой добавляется одной строкой словаря;
+poi.py → require_user — все мутации требуют токена; право владения проверяется в WHERE (чужая точка = 404);
+models.py → UserPoi.owner_id — nullable: старые точки «ничьи», видны всем, редактировать их нельзя.
+
+
+9. Типичные проблемы
+Симптом	Причина и решение
+При старте ошибка can't adapt type 'Geometry' или no such function: ST_MakePoint	не установлено расширение PostGIS: CREATE EXTENSION postgis;
+Слои работают, поиск рядом медленный	нет индексов по geom::geography — выполните SQL из раздела 4
+Слой «Мои точки» пуст, хотя точки есть	фронт обращается к /api/pois/pois-geojson; проверьте curl localhost:8000/api/pois/pois-geojson и версию файла
+401 на добавление точки	токен истёк (12 часов) или не был передан — войдите заново
+404 при редактировании чужой точки	это ожидаемое поведение: чужая точка неотличима от несуществующей
+«Точка не добавляется» при заполненной форме	проверьте поле статуса: скорее всего, не выполнен вход
+
+
+10. Известные ограничения
+Токен живёт 12 часов без обновления — для многопользовательского продакшена нужны refresh-токены.
+Чтение API публично: список и GeoJSON-слой показывают все точки всех пользователей. Если нужен режим «каждый видит только своё» — в эндпоинтах добавляется фильтр по текущему пользователю.
+Структура справочников предполагается уже импортированной внешним скриптом; в репозитории нет кода загрузки данных Foursquare/OSM.
+Миграции схемы выполняются вручную SQL-скриптом (или create_all на чистой базе); при развитии схемы стоит перейти на Alembic.
+Пароль сброса нет: изменение пароля выполняется напрямую в БД (password_hash — bcrypt).
+
+
+11. Что можно добавить дальше
+По убыванию практической ценности: вынести конфиг в .env через python-dotenv (частично уже сделано через os.getenv); Alembic-миграции; Cache-Control/ETag для слоёв.
+
+Если возникнут вопросы по конкретному файлу или сценарию — могу разобрать его подробнее.
