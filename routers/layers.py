@@ -133,10 +133,14 @@ async def get_layer_geojson(
     columns = await table_columns(session, model)
     tbl = aliased(model, name="t")
 
+    geom_src = tbl.geom
+    if model.__table__.c["geom"].type.geometry_type == "MULTIPOINT":
+        geom_src = func.ST_GeometryN(tbl.geom, 1)
+
     stmt = (
         select(
             tbl.fid,
-            func.ST_AsGeoJSON(tbl.geom, 6).label("geometry"),
+            func.ST_AsGeoJSON(geom_src, 6).label("geometry"),
             _properties_expr(tbl, columns).label("properties"),
         )
         .limit(limit)
