@@ -1,501 +1,4 @@
-1. /database.py:
-
-"""Подключение к PostgreSQL: движок, пул соединений, фабрика сессий.
-
-Центральная точка доступа к БД для всего приложения. Данные для подключения
-берутся из переменной окружения DATABASE_URL, fallback — локальная dev-база.
-"""
-
-import os
-
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-
-#: Имя схемы БД, в которой живут все таблицы проекта.
-SCHEMA = "map_app1"
-
-#: Строка подключения (асинхронный драйвер asyncpg).
-DB_DSN = os.getenv(
-    "DATABASE_URL",
-    "postgresql+asyncpg://app:app@localhost:5432/map_app",
-)
-
-#: Единственный на процесс асинхронный движок с пулом соединений.
-engine = create_async_engine(DB_DSN, echo=False, pool_size=5, max_overflow=10)
-
-#: Фабрика сессий. expire_on_commit=False обязателен для async: без него
-#: обращение к атрибутам ORM-объекта после commit вызвало бы скрытый
-#: синхронный I/O и ошибку MissingGreenlet.
-SessionMaker = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
-
-
-async def get_session() -> AsyncSession:
-    """Dependency FastAPI: отдаёт сессию БД на время одного запроса.
-
-    Сессия открывается до yield и закрывается после ответа; при исключении
-    в эндпоинте транзакция откатывается, чтобы незавершённые изменения
-    не «висели» в открытом соединении.
-
-    Yields:
-        AsyncSession: активная сессия SQLAlchemy для запроса.
-    """
-    async with SessionMaker() as session:
-        try:
-            yield session
-        except Exception:
-            await session.rollback()
-            raise
-
-
-2. /models.py:
-
-"""ORM-модели проекта: справочники POI, пользователи, свои точки.
-
-Все таблицы живут в схеме map_app1. Геометрия — PostGIS-типы в SRID 4326
-(WGS 84). Справочные таблицы _poi_* только читаются приложением — их
-структура и данные формируются внешним импортом.
-"""
-
-from datetime import datetime
-
-from geoalchemy2 import Geometry
-from sqlalchemy import ForeignKey, String, func
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-
-from database import SCHEMA
-
-
-class Base(DeclarativeBase):
-    """Общий базовый класс всех ORM-моделей; держит реестр таблиц (metadata)."""
-
-    pass
-
-
-class SpatialMixin:
-    """Миксин гео-таблиц: первичный ключ fid.
-
-    Геометрия объявляется в самой модели, потому что тип различается
-    (MULTIPOINT у точечных слоёв, MULTIPOLYGON у площадных).
-    """
-
-    fid: Mapped[int] = mapped_column(primary_key=True)
-
-
-class PoiFsqPoint(Base, SpatialMixin):
-    """POI из Foursquare. Справочник, только чтение.
-
-    Колонки (категории, адреса и т.п.) формируются внешним импортом.
-    В таблице нет колонки type: атрибут type мапится на основную
-    категорию точки из колонки cat_name.
-    """
-
-    __tablename__ = "_poi_fsq_point"      # было: "_poi-fsq-point"
-    __table_args__ = {"schema": SCHEMA}
-
-    geom = mapped_column(Geometry("MULTIPOINT", srid=4326))
-    name = mapped_column(String, nullable=True)
-    type = mapped_column("cat_name", String, nullable=True)
-
-
-class PoiOsmPoint(Base, SpatialMixin):
-    """POI из OpenStreetMap: точечные объекты (кафе, музеи и т.д.)."""
-
-    __tablename__ = "_poi_osm_point"      # было: "_poi-osm-point"
-    __table_args__ = {"schema": SCHEMA}
-
-    geom = mapped_column(Geometry("MULTIPOINT", srid=4326))
-    name = mapped_column(String, nullable=True)
-    type = mapped_column(String(50), nullable=True)
-
-
-class PoiOsmPolygon(Base, SpatialMixin):
-    """POI из OpenStreetMap: площадные объекты (контуры зданий, парков)."""
-
-    __tablename__ = "_poi_osm_polygon"    # было: "_poi-osm-point"
-    __table_args__ = {"schema": SCHEMA}
-
-    geom = mapped_column(Geometry("MULTIPOLYGON", srid=4326))
-    name = mapped_column(String, nullable=True)
-    type = mapped_column(String(50), nullable=True)
-
-
-class User(Base):
-    """Пользователь приложения. Пароль хранится только в виде bcrypt-хэша."""
-
-    __tablename__ = "users"
-    __table_args__ = {"schema": SCHEMA}
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    email: Mapped[str] = mapped_column(String(255), unique=True)
-    password_hash: Mapped[str] = mapped_column(String(255))
-    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
-
-
-class UserPoi(Base):
-    """Пользовательская точка на карте.
-
-    owner_id nullable: точки, созданные до появления авторизации,
-    остаются «ничьими» — видны всем, но не редактируются никем.
-    """
-
-    __tablename__ = "user_pois"
-    __table_args__ = {"schema": SCHEMA}
-
-    fid: Mapped[int] = mapped_column(primary_key=True)
-    name: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    type: Mapped[str | None] = mapped_column(String(50), nullable=True)
-    owner_id: Mapped[int | None] = mapped_column(
-        ForeignKey(f"{SCHEMA}.users.id"), nullable=True
-    )
-    geom = mapped_column(Geometry("MULTIPOINT", srid=4326))
-
-
-
-3. /queries.py:
-
-"""Радиальный поиск по слоям справочников POI.
-
-Тип объекта строится по фактическим колонкам таблицы (information_schema):
-у OSM-таблиц колонки type нет, категория собирается из тегов
-(amenity, leisure, tourism...), у Foursquare — из cat_name,
-у Overture — из basic_cat (запасной вариант categories->>'primary').
-
-Схему таблиц берём из модели, если она задана явно; иначе ищем по имени
-таблицы без фильтра по схеме — current_schema() соединения может
-указывать не туда, где реально живут таблицы (search_path).
-
-Для таблиц с нестандартной схемой (нет колонки name или type) работает
-реестр _TABLE_EXPRS: nearby_stmt берёт из него выражения имени и типа,
-а флаг dedup_fid — для таблиц «одна строка — одна категория»:
-их строки схлопываются через DISTINCT ON (fid).
-"""
-
-import logging
-
-from geoalchemy2 import Geography
-from sqlalchemy import cast, func, inspect as sa_inspect, literal_column, select, text
-from sqlalchemy.orm import aliased
-
-logger = logging.getLogger(__name__)
-
-#: Система координат WGS 84 (GPS).
-SRID = 4326
-
-#: OSM-колонки-категории: первая непустая считается типом объекта.
-OSM_CATEGORY_COLUMNS = ("amenity", "leisure", "tourism", "shop", "office", "man_made")
-
-#: Кэш фактических колонок таблиц — заполняется один раз за жизнь процесса.
-_columns_cache: dict[type, set[str]] = {}
-
-
-async def table_columns(session, model) -> set[str]:
-    """Фактический набор колонок таблицы из information_schema, с кэшем.
-
-    ORM-модель может отображать атрибуты на колонки, которых в БД нет
-    (как type у PoiOsmPoint) — опираемся на реальную схему, а не на маппинг.
-    """
-    cols = _columns_cache.get(model)
-    if cols is None:
-        if model.__table__.schema:
-            where = "table_schema = :schema AND table_name = :name"
-            params = {"schema": model.__table__.schema, "name": model.__tablename__}
-        else:
-            where = "table_name = :name"
-            params = {"name": model.__tablename__}
-        rows = await session.execute(
-            text(f"SELECT column_name FROM information_schema.columns WHERE {where}"),
-            params,
-        )
-        cols = {r[0] for r in rows}
-        if not cols:
-            logger.warning(
-                "table_columns: для таблицы %r (schema=%r) колонки не найдены — "
-                "тип объекта будет заменён на имя",
-                model.__tablename__, model.__table__.schema,
-            )
-        else:
-            logger.info("table_columns: %s → %s", model.__tablename__, sorted(cols))
-        _columns_cache[model] = cols
-    return cols
-
-
-def _table_ref(tbl) -> str:
-    """Имя таблицы в SQL с учётом алиаса: у aliased(model, name='t')
-    это 't', у обычного класса — имя таблицы.
-
-    getattr(tbl, 'name') не подходит: на алиасе он вернёт
-    инструментированный атрибут модели name (repr вида
-    aliased(PoiOsmPoint).name), а не строку 't'.
-    """
-    info = sa_inspect(tbl)
-    alias = getattr(info, "name", None)
-    if not alias or alias == tbl.__table__.name:
-        return tbl.__table__.name
-    return alias
-
-
-def _col(tbl, name: str):
-    """Ссылка на колонку таблицы: из маппинга, а если модель её не
-    объявляет — как SQL-фрагмент с алиасом таблицы (t.<колонка>)."""
-    try:
-        return tbl.__table__.c[name]
-    except KeyError:
-        return literal_column(f"{_table_ref(tbl)}.{name}")
-
-
-def type_expr(tbl, columns: set[str]):
-    """Выражение «типа объекта» с учётом реальных колонок таблицы.
-
-    Приоритет: колонка type → cat_name (Foursquare) → первая непустая
-    из OSM-категорий → osm_type (node/way). None, если не вычислим.
-    """
-    if "type" in columns:
-        return _col(tbl, "type")
-    if "cat_name" in columns:
-        return _col(tbl, "cat_name")
-    cats = [_col(tbl, c) for c in OSM_CATEGORY_COLUMNS if c in columns]
-    if cats:
-        return func.coalesce(*cats)
-    if "osm_type" in columns:
-        return _col(tbl, "osm_type")
-    return None
-
-
-def _overture_type(tbl):
-    """Тип объекта Overture: basic_cat, а если пуст — categories->>'primary'.
-
-    categories — JSONB вида {"primary": "...", "alternate": [...]},
-    так что «primary» достаём оператором ->>.
-    """
-    ref = _table_ref(tbl)
-    return func.coalesce(
-        _col(tbl, "basic_cat"),
-        literal_column(f"{ref}.categories->>'primary'"),
-    )
-
-
-def _overture_name(tbl):
-    """Имя объекта Overture: names_pri — простая текстовая колонка
-    с primary-именем; запасной вариант — brand."""
-    return func.coalesce(_col(tbl, "names_pri"), _col(tbl, "brand"), "—")
-
-
-#: Реестр таблиц с нестандартной схемой: выражения имени и типа,
-#: которые nearby_stmt использует вместо общих type_expr/tbl.name,
-#: а также флаг dedup_fid для таблиц «одна строка — одна категория»
-#: (Foursquare хранит по строке на каждую категорию места).
-_TABLE_EXPRS: dict[str, dict] = {
-    "_poi_overture_point": {"type": _overture_type, "name": _overture_name},
-    "_poi_fsq_point": {"dedup_fid": True},
-}
-
-
-async def nearby_stmt(session, model, lat: float, lon: float,
-                      radius_m: float, limit: int):
-    """Строит запрос радиального поиска по слою справочника.
-
-    Радиус в метрах: геометрия приводится к geography, где ST_Distance
-    и ST_DWithin считают в метрах на референц-эллипсоиде WGS 84.
-    Приведение делается без geometry_type: геометрии в таблицах
-    могут быть и POINT, и MULTIPOINT, а фиксированный тип в cast
-    вызывает у PostgreSQL «Geometry type does not match column type».
-    Координаты берём через ST_Centroid: ST_Y/ST_X напрямую принимают
-    только POINT и падают на MULTIPOINT с ошибкой
-    «Argument to ST_Y() must have type POINT».
-
-    Для таблиц с флагом dedup_fid строки одного объекта схлопываются
-    через DISTINCT ON (fid): остаётся ближайшая к точке строка каждого
-    объекта, финальная сортировка по расстоянию — в подзапросе.
-
-    Имя и тип всегда оборачиваются в coalesce(..., '—'), чтобы в ответ
-    не попадали NULL.
-    """
-    columns = await table_columns(session, model)
-    tbl = aliased(model, name="t")
-
-    point = func.ST_SetSRID(func.ST_MakePoint(lon, lat), SRID)
-    geom_geog = cast(tbl.geom, Geography())
-    point_geog = cast(point, Geography())
-
-    distance_m = func.ST_Distance(geom_geog, point_geog).label("distance_m")
-
-    extra = _TABLE_EXPRS.get(model.__tablename__, {})
-    if "type" in extra:
-        t_expr = extra["type"](tbl)
-    else:
-        t_expr = type_expr(tbl, columns)
-
-    if "name" in extra:
-        name_expr = extra["name"](tbl)
-    else:
-        name_expr = tbl.name if hasattr(tbl, "name") else None
-
-    if t_expr is None:
-        t_expr = func.coalesce(name_expr, "—") if name_expr is not None else literal_column("'—'")
-
-    if name_expr is None:
-        name_expr = literal_column("'—'")
-
-    stmt = (
-        select(
-            tbl.fid,
-            func.ST_Y(func.ST_Centroid(tbl.geom)).label("lat"),
-            func.ST_X(func.ST_Centroid(tbl.geom)).label("lon"),
-            func.coalesce(name_expr, "—").label("name"),
-            func.coalesce(t_expr, "—").label("type"),
-            distance_m,
-        )
-        .where(func.ST_DWithin(geom_geog, point_geog, radius_m))
-    )
-
-    if "dedup_fid" in extra:
-        # DISTINCT ON требует, чтобы сортировка начиналась с fid:
-        # выбираем ближайшую к точке строку каждого объекта.
-        inner = stmt.distinct(tbl.fid).order_by(tbl.fid, distance_m.asc()).subquery()
-        return select(inner).order_by(inner.c.distance_m.asc()).limit(limit)
-
-    return stmt.order_by(distance_m.asc()).limit(limit)
-
-
-
-
-
-
-
-4. /schemas.py:
-
-"""Pydantic-схемы: контракт входа и выхода API.
-
-Классы описывают тела запросов и формы ответов; валидация типов,
-диапазонов координат и длин строк выполняется до входа в эндпоинт.
-"""
-
-from typing import Literal
-
-from pydantic import BaseModel, ConfigDict, Field
-
-#: Допустимые категории точек; согласованы с <select> на фронтенде.
-POI_TYPES = Literal["other", "sight", "park", "museum"]
-
-
-class POICreate(BaseModel):
-    """Тело POST /api/pois: создание точки."""
-
-    name: str | None = Field(None, max_length=255)
-    type: POI_TYPES = "other"
-    lat: float = Field(ge=-90, le=90, description="Широта")
-    lon: float = Field(ge=-180, le=180, description="Долгота")
-
-
-class POIUpdate(BaseModel):
-    """Тело PATCH /api/pois/{fid}: частичное обновление.
-
-    Клиент присылает только изменяемые поля. lat и lon меняются парой —
-    проверка парности делается в эндпоинте.
-    """
-
-    name: str | None = Field(None, max_length=255)
-    type: POI_TYPES | None = None
-    lat: float | None = Field(None, ge=-90, le=90)
-    lon: float | None = Field(None, ge=-180, le=180)
-
-
-class POIOut(BaseModel):
-    """Точка в ответе API. name может быть null, если не задан."""
-
-    id: int
-    lat: float
-    lon: float
-    name: str | None
-    type: str | None = "other"
-
-    model_config = ConfigDict(from_attributes=True)
-
-
-class POIListOut(BaseModel):
-    """Обёртка списка точек: массив + фактическое число записей страницы."""
-
-    items: list[POIOut]
-    count: int
-
-
-class UserCreate(BaseModel):
-    """Тело /api/auth/register и /api/auth/login."""
-
-    email: str = Field(max_length=255)
-    password: str = Field(min_length=8, max_length=128)
-
-
-class TokenOut(BaseModel):
-    """Ответ /api/auth/login: JWT-токен доступа."""
-
-    access_token: str
-    token_type: str = "bearer"
-
-
-5. /security.py:
-
-"""Криптографические примитивы: хэширование паролей и JWT-токены.
-
-Пароли — bcrypt напрямую (без passlib: библиотека не обновляется с 2020
-года и несовместима с bcrypt 4.1+). Токены — HS256 с TTL 12 часов.
-"""
-
-import os
-from datetime import datetime, timedelta, timezone
-
-import bcrypt
-import jwt
-from dotenv import load_dotenv
-
-# Читает .env из корня проекта (то место, откуда запускается main.py).
-# Вызов до чтения SECRET_KEY — иначе фолбэк сработает раньше, чем файл.
-load_dotenv()
-
-#: Секрет для подписи токенов. В продакшене задаётся только через окружение;
-#: dev-фолбэк годится исключительно для локальной разработки.
-SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-change-me")
-ALGORITHM = "HS256"
-TOKEN_TTL = timedelta(hours=12)
-
-
-def hash_password(password: str) -> str:
-    """Вычисляет bcrypt-хэш пароля для хранения в БД."""
-    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
-
-
-def verify_password(password: str, password_hash: str) -> bool:
-    """Проверяет пароль против сохранённого bcrypt-хэша."""
-    return bcrypt.checkpw(password.encode(), password_hash.encode())
-
-
-def create_token(user_id: int) -> str:
-    """Создаёт JWT доступа для пользователя со сроком жизни TOKEN_TTL.
-
-    Args:
-        user_id: Идентификатор пользователя, кладётся в claim sub.
-
-    Returns:
-        Подписанный JWT-токен строкой.
-    """
-    payload = {"sub": str(user_id), "exp": datetime.now(timezone.utc) + TOKEN_TTL}
-    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
-
-
-def decode_token(token: str) -> int:
-    """Разбирает и проверяет JWT, возвращает id пользователя.
-
-    Бросает jwt.InvalidTokenError при неверной подписи или истёкшем
-    сроке — вызывающий код обязан это перехватить.
-    """
-    payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-    return int(payload["sub"])
-
-
-6. /routers/__init__.py:
-"""Пакет роутеров: auth, poi, layers."""
-
-
-7. /routers/auth.py:
+1. routers\auth.py:
 
 """Аутентификация: регистрация, вход и зависимости авторизации.
 
@@ -588,7 +91,7 @@ async def require_user(user: User | None = Depends(get_current_user)) -> User:
     return user
 
 
-8. /routers/layers.py:
+2. routers\layers.py:
 
 """Геослои справочников POI: GeoJSON-отдача и радиальный поиск.
 
@@ -780,8 +283,7 @@ async def get_layer_nearby(
     ]
 
 
-
-9. /routers/poi.py:
+3. routers\poi.py:
 
 """Пользовательские точки: CRUD, радиальный поиск и GeoJSON-слой.
 
@@ -1062,10 +564,56 @@ async def delete_poi(
     await session.commit()
 
 
+4. routers\route.py:
+
+"""Маршруты: HTTP-эндпоинт над routing.py (пешеход и автомобиль)."""
+
+import json
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from database import get_session
+from routing import RoutingNotReady, find_route
+
+router = APIRouter(prefix="/api/route", tags=["Route"])
 
 
+@router.get("")
+async def get_route(
+    start_lat: float = Query(ge=-90, le=90),
+    start_lon: float = Query(ge=-180, le=180),
+    end_lat: float = Query(ge=-90, le=90),
+    end_lon: float = Query(ge=-180, le=180),
+    layer: Literal["both", "osm"] = Query(
+        "both", description="Сеть дорог"),
+    mode: Literal["walk", "car"] = Query(
+        "walk", description="Способ передвижения"),
+    session: AsyncSession = Depends(get_session),
+):
+    """Маршрут между двумя точками: пешком или на автомобиле.
 
-10. /static/index.html:
+    Ответ — GeoJSON FeatureCollection с одной фичей-линией; метаданные:
+    length_m (метры), time_min (минуты: пешком или по профилю скоростей),
+    snapped_m (насколько кликнутые точки отстоят от сети) и warnings.
+    """
+    try:
+        result = await find_route(
+            session, layer, start_lat, start_lon, end_lat, end_lon, mode=mode)
+    except RoutingNotReady as e:
+        raise HTTPException(503, str(e))
+    if result is None:
+        raise HTTPException(
+            404, "Маршрут не найден: точки не связаны дорожной сетью"
+        )
+    return Response(
+        content=json.dumps(result, ensure_ascii=False, separators=(",", ":")),
+        media_type="application/geo+json",
+    )
+
+
+5. static\index.html:
 
 <!DOCTYPE html>
 <html lang="ru">
@@ -1169,6 +717,18 @@ font-size: 13px;
 }
 .user-line .email { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
 .logout { border: none; background: none; color: var(--accent); cursor: pointer; padding: 0; }
+
+/* ---------- Итог маршрута ---------- */
+#route_info {
+margin-top: 8px;
+font-size: 17px;
+font-weight: 700;
+color: var(--text);
+background: #f0f6ff;
+border-left: 4px solid var(--accent);
+padding: 8px 10px;
+border-radius: 6px;
+}
 
 /* ---------- Превью точки ---------- */
 #pending-marker {
@@ -1289,6 +849,21 @@ padding: 18px;
 </select>
 <input id="near_radius" type="number" value="500" min="10" max="50000" style="margin-top:6px">
 <button class="btn secondary" id="btn_near">Найти вокруг центра карты</button>
+
+<h4>Маршрут</h4>
+<select id="route_layer">
+<option value="both">Все сети</option>
+<option value="osm">OpenStreetMap</option>
+</select>
+<select id="route_mode" style="margin-top:6px">
+<option value="walk">Пешком</option>
+<option value="car">На автомобиле</option>
+</select>
+<button class="btn secondary" id="btn_route_a" style="margin-top:6px">Старт: кликните по карте</button>
+<button class="btn secondary" id="btn_route_b" style="margin-top:6px">Финиш: кликните по карте</button>
+<button class="btn" id="btn_route_go" style="margin-top:6px">Проложить маршрут</button>
+<button class="btn secondary" id="btn_route_clear">Сбросить</button>
+<div id="route_info"></div>
 </div>
 
 <!-- Кнопка обязана стоять ПОСЛЕ панели: CSS-селектор
@@ -1365,13 +940,44 @@ const title = p.name || p.cat_name || 'Без названия';
 const type = p.type || p.cat_name || (Object.keys(p).length ? Object.keys(p).join(', ') : '—');
 return `<b>${title}</b><br>Тип: ${type}`;
 }
+
+// ИЗМЕНЕНО: единая точка выбора координат. Обрабатывает и клик по карте,
+// и клик прямо по объекту (точка POI, полигон, результат поиска) —
+// раньше клик по объекту перехватывался слоем и до map.on('click')
+// не доходил, поэтому точку было невозможно взять в качестве старта/финиша.
+function pickOnMap(latlng) {
+if (routeMode) {
+map.closePopup();
+setRoutePoint(routeMode, latlng);
+routeMode = null;
+document.getElementById('map').style.cursor = '';
+return true;
+}
+if (pendingPoint) {
+submitNewPoi(latlng);
+return true;
+}
+return false;
+}
+
+// ИЗМЕНЕНО: вешаем выбор точки прямо на слой. Если активен режим
+// старта/финиша или добавления точки — забираем координату и гасим
+// всплытие события; в обычном режиме слой работает как раньше (попап).
+function hookPick(layer) {
+layer.on('click', e => {
+if (pickOnMap(e.latlng)) L.DomEvent.stopPropagation(e);
+});
+}
+
 function bindPopup(f, layer) {
 layer.bindPopup(popupHtml(f));
+hookPick(layer); // ИЗМЕНЕНО
 }
 function userPopup(f, layer) {
 layer.bindPopup(popupHtml(f) +
 (f.id ? `<br><button data-edit="${f.id}">Изменить</button>
 <button data-del="${f.id}">Удалить</button>` : ''));
+hookPick(layer); // ИЗМЕНЕНО
 }
 
 // ---------- Слои ----------
@@ -1521,6 +1127,11 @@ L.circleMarker([pos.coords.latitude, pos.coords.longitude],
 let editingFid = null;
 
 map.on('popupopen', e => {
+// ИЗМЕНЕНО: пока пользователь выбирает точку (старт/финиш маршрута
+// или добавление своей точки), атрибутивное окно не нужно —
+// закрываем его сразу, если клик пришёлся на объект с попапом
+if (routeMode || pendingPoint) { map.closePopup(); return; }
+
 const el = e.popup.getElement();
 if (!el) return;
 const edit = el.querySelector('[data-edit]');
@@ -1583,14 +1194,98 @@ const items = await resp.json();
 if (nearLayerGroup) map.removeLayer(nearLayerGroup);
 nearLayerGroup = L.markerClusterGroup({ maxClusterRadius: 40 });
 items.forEach(it => {
-L.circleMarker([it.lat, it.lon], { radius: 7, color: '#c0392b', fillOpacity: 0.6 })
-.bindPopup(`<b>${it.name || '—'}</b><br>${it.distance_m} м`)
-.addTo(nearLayerGroup);
+const m = L.circleMarker([it.lat, it.lon], { radius: 7, color: '#c0392b', fillOpacity: 0.6 })
+.bindPopup(`<b>${it.name || '—'}</b><br>${it.distance_m} м`);
+hookPick(m); // ИЗМЕНЕНО: результаты поиска тоже можно брать как старт/финиш
+m.addTo(nearLayerGroup);
 });
 nearLayerGroup.addTo(map);
 toast(`Найдено: ${items.length} в радиусе ${radius} м`, 'ok');
 }
 document.getElementById('btn_near').addEventListener('click', searchNearby);
+
+// ---------- Маршрут ----------
+const routePts = { a: null, b: null };
+const routeMarkers = { a: null, b: null };
+const routeColors = { a: '#16a34a', b: '#dc2626' };
+const routeBtns = {
+a: document.getElementById('btn_route_a'),
+b: document.getElementById('btn_route_b'),
+};
+let routeMode = null;   // какой маркер ждём: 'a' | 'b' | null
+let routeLayer = null;
+
+function setRoutePoint(kind, latlng) {
+routePts[kind] = latlng;
+if (routeMarkers[kind]) map.removeLayer(routeMarkers[kind]);
+routeMarkers[kind] = L.circleMarker(latlng, {
+radius: 7, color: routeColors[kind], fillColor: routeColors[kind],
+fillOpacity: 0.9, weight: 2,
+}).bindPopup(kind === 'a' ? 'Старт' : 'Финиш').addTo(map);
+routeBtns[kind].textContent = (kind === 'a' ? 'Старт' : 'Финиш') + ': ' +
+latlng.lat.toFixed(5) + ', ' + latlng.lng.toFixed(5);
+}
+
+for (const kind of ['a', 'b']) {
+routeBtns[kind].addEventListener('click', () => {
+pendingPoint = false; // гасим режим добавления точки, если он был активен
+routeMode = routeMode === kind ? null : kind;
+document.getElementById('map').style.cursor = routeMode ? 'crosshair' : '';
+});
+}
+
+// ИЗМЕНЕНО: вместо нескольких разрозненных обработчиков — один,
+// который сводит всё к pickOnMap (карта или конкретный объект)
+map.on('click', e => {
+if (pickOnMap(e.latlng)) return;
+if (previewMarker) { map.removeLayer(previewMarker); previewMarker = null; }
+});
+
+async function buildRoute() {
+if (!routePts.a || !routePts.b) { err('Укажите старт и финиш'); return; }
+const layer = document.getElementById('route_layer').value;
+const travel = document.getElementById('route_mode').value;
+const info = document.getElementById('route_info');
+info.textContent = 'Считаем маршрут…';
+const q = new URLSearchParams({
+start_lat: routePts.a.lat, start_lon: routePts.a.lng,
+end_lat: routePts.b.lat, end_lon: routePts.b.lng,
+layer, mode: travel,
+});
+const resp = await fetch('/api/route?' + q);
+if (!resp.ok) {
+info.textContent = '';
+const e = await resp.json().catch(() => ({}));
+err(e.detail || 'Маршрут не построен');
+return;
+}
+const geojson = await resp.json();
+if (routeLayer) map.removeLayer(routeLayer);
+routeLayer = L.geoJSON(geojson, {
+style: { color: '#2563eb', weight: 5, opacity: 0.75, lineCap: 'round' },
+}).addTo(map);
+map.fitBounds(routeLayer.getBounds().pad(0.15));
+const warn = (geojson.snapped_m?.start > 300 || geojson.snapped_m?.end > 300)
+? ' (точка далеко от дороги)' : '';
+const unit = travel === 'car' ? 'на авто' : 'пешком';
+info.textContent = `${(geojson.length_m / 1000).toFixed(2)} км · ` +
+`~${Math.round(geojson.time_min)} мин ${unit}${warn}`;
+}
+
+document.getElementById('btn_route_go').addEventListener('click', buildRoute);
+
+document.getElementById('btn_route_clear').addEventListener('click', () => {
+for (const k of ['a', 'b']) {
+if (routeMarkers[k]) { map.removeLayer(routeMarkers[k]); routeMarkers[k] = null; }
+routePts[k] = null;
+routeBtns[k].textContent =
+k === 'a' ? 'Старт: кликните по карте' : 'Финиш: кликните по карте';
+}
+routeMode = null;
+document.getElementById('map').style.cursor = '';
+if (routeLayer) { map.removeLayer(routeLayer); routeLayer = null; }
+document.getElementById('route_info').textContent = '';
+});
 
 // ---------- Добавление точки с превью ----------
 let pendingPoint = false;
@@ -1617,30 +1312,29 @@ interactive: false
 previewMarker.setLatLng(e.latlng);
 }
 });
-map.on('click', () => {
-if (previewMarker) { map.removeLayer(previewMarker); previewMarker = null; }
-});
 
-map.on('click', async e => {
-if (!pendingPoint) return;
+// ИЗМЕНЕНО: сохранение точки вынесено в отдельную функцию,
+// её вызывают и клик по карте, и клик прямо по объекту POI
+async function submitNewPoi(latlng) {
 pendingPoint = false;
 btnAdd.textContent = 'Кликнуть по карте → добавить';
 btnAdd.classList.remove('secondary');
 document.getElementById('map').style.cursor = '';
+if (previewMarker) { map.removeLayer(previewMarker); previewMarker = null; }
 
 const name = document.getElementById('poi_name').value || null;
 const type = document.getElementById('poi_type').value;
 
 const resp = await fetch('/api/pois', {
 method: 'POST', headers: authHeaders(),
-body: JSON.stringify({ name, lat: e.latlng.lat, lon: e.latlng.lng, type })
+body: JSON.stringify({ name, lat: latlng.lat, lon: latlng.lng, type })
 });
 if (resp.status === 401) { err('Войдите, чтобы добавлять точки'); return; }
 if (!resp.ok) { err('Ошибка сохранения'); return; }
 toast('Точка добавлена', 'ok');
 document.getElementById('poi_name').value = '';
 await refreshLayer('user');
-});
+}
 
 // ---------- Вход / регистрация / выход ----------
 async function doAuth(method) {
@@ -1699,16 +1393,62 @@ toggleLayer('user', true);
 
 
 
+6. database.py:
+
+"""Подключение к PostgreSQL: движок, пул соединений, фабрика сессий.
+
+Центральная точка доступа к БД для всего приложения. Данные для подключения
+берутся из переменной окружения DATABASE_URL, fallback — локальная dev-база.
+"""
+
+import os
+
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+#: Имя схемы БД, в которой живут все таблицы проекта.
+SCHEMA = "map_app1"
+
+#: Строка подключения (асинхронный драйвер asyncpg).
+DB_DSN = os.getenv(
+    "DATABASE_URL",
+    "postgresql+asyncpg://app:app@localhost:5432/map_app",
+)
+
+#: Единственный на процесс асинхронный движок с пулом соединений.
+engine = create_async_engine(DB_DSN, echo=False, pool_size=5, max_overflow=10)
+
+#: Фабрика сессий. expire_on_commit=False обязателен для async: без него
+#: обращение к атрибутам ORM-объекта после commit вызвало бы скрытый
+#: синхронный I/O и ошибку MissingGreenlet.
+SessionMaker = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
 
 
+async def get_session() -> AsyncSession:
+    """Dependency FastAPI: отдаёт сессию БД на время одного запроса.
 
-11. main.py:
+    Сессия открывается до yield и закрывается после ответа; при исключении
+    в эндпоинте транзакция откатывается, чтобы незавершённые изменения
+    не «висели» в открытом соединении.
+
+    Yields:
+        AsyncSession: активная сессия SQLAlchemy для запроса.
+    """
+    async with SessionMaker() as session:
+        try:
+            yield session
+        except Exception:
+            await session.rollback()
+            raise
+
+
+7. main.py:
 
 """Точка входа приложения: сборка FastAPI, lifespan, роутеры, статика.
 
-Запуск: uvicorn main:app. При старте создаёт схему, расширение PostGIS
-и только собственные таблицы (users, user_pois) — импортированные
-справочники уже существуют.
+Запуск: uvicorn main:app. При старте создаёт схему, расширения PostGIS
+и pgRouting, только собственные таблицы (users, user_pois, route_edges) —
+импортированные справочники уже существуют. Отдельной транзакцией
+собирает граф маршрутизации из слоя дорог highway_line_osm.
 """
 
 import logging
@@ -1730,16 +1470,18 @@ from fastapi.staticfiles import StaticFiles          # noqa: E402
 from sqlalchemy import text                          # noqa: E402
 
 from database import SCHEMA, engine                  # noqa: E402
-from models import Base, User, UserPoi               # noqa: E402
-from routers import auth, layers, poi                # noqa: E402
+from models import Base, User, UserPoi, RouteEdge    # noqa: E402
+from routers import auth, layers, poi, route         # noqa: E402
+from routing import RoutingNotReady, ensure_route_network  # noqa: E402
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """События запуска и остановки приложения.
 
-    До yield — startup: расширение PostGIS, схема и собственные таблицы
-    (create_all идемпотентен, безопасен при каждом старте).
+    До yield — startup: расширения PostGIS и pgRouting, схема и
+    собственные таблицы (create_all идемпотентен, безопасен при каждом
+    старте), затем сборка графа маршрутизации в отдельной транзакции.
     После yield — shutdown: корректное закрытие пула соединений.
     """
     logger.info("Startup: инициализация БД (PostGIS, схема %s, таблицы)", SCHEMA)
@@ -1748,9 +1490,21 @@ async def lifespan(app: FastAPI):
         await conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{SCHEMA}"'))
         await conn.run_sync(
             Base.metadata.create_all,
-            tables=[User.__table__, UserPoi.__table__],
+            tables=[User.__table__, UserPoi.__table__, RouteEdge.__table__],
         )
     logger.info("Startup завершён, сервер готов")
+
+    # Граф маршрутизации строим в отдельной транзакции: если pgRouting
+    # недоступен или сборка упала, таблицы приложения уже созданы, а
+    # маршрутизация просто отключится с предупреждением в логе.
+    try:
+        async with engine.begin() as conn:
+            await ensure_route_network(conn)
+    except RoutingNotReady as e:
+        logger.warning("Маршрутизация отключена: %s", e)
+    except Exception:
+        logger.exception("Не удалось построить граф маршрутизации")
+
     yield
     logger.info("Shutdown: закрываем пул соединений")
     await engine.dispose()
@@ -1760,6 +1514,9 @@ app = FastAPI(title="Map App", lifespan=lifespan)
 app.include_router(auth.router)
 app.include_router(poi.router)
 app.include_router(layers.router)
+app.include_router(route.router)
+
+app.mount("/static", StaticFiles(directory="static"), name="static")
 
 
 @app.exception_handler(Exception)
@@ -1784,18 +1541,885 @@ async def index():
     return FileResponse("static/index.html")
 
 
-app.mount("/static", StaticFiles(directory="static"), name="static")
+if __name__ == '__main__':
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
 
 
+8. models.py:
 
-12. requirements.txt:
+"""ORM-модели проекта: справочники POI, пользователи, свои точки.
 
-fastapi
-uvicorn[standard]
-sqlalchemy[asyncio]
-greenlet
-asyncpg
-geoalchemy2
-pydantic>=2
-pyjwt
-bcrypt
+Все таблицы живут в схеме map_app1. Геометрия — PostGIS-типы в SRID 4326
+(WGS 84). Справочные таблицы _poi_* только читаются приложением — их
+структура и данные формируются внешним импортом.
+"""
+
+from datetime import datetime
+
+from geoalchemy2 import Geometry
+from sqlalchemy import Boolean, ForeignKey, String, func
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from database import SCHEMA
+
+
+class Base(DeclarativeBase):
+    """Общий базовый класс всех ORM-моделей; держит реестр таблиц (metadata)."""
+
+    pass
+
+
+class SpatialMixin:
+    """Миксин гео-таблиц: первичный ключ fid.
+
+    Геометрия объявляется в самой модели, потому что тип различается
+    (MULTIPOINT у точечных слоёв, MULTIPOLYGON у площадных).
+    """
+
+    fid: Mapped[int] = mapped_column(primary_key=True)
+
+
+class PoiFsqPoint(Base, SpatialMixin):
+    """POI из Foursquare. Справочник, только чтение.
+
+    Колонки (категории, адреса и т.п.) формируются внешним импортом.
+    В таблице нет колонки type: атрибут type мапится на основную
+    категорию точки из колонки cat_name.
+    """
+
+    __tablename__ = "_poi_fsq_point"      # было: "_poi-fsq-point"
+    __table_args__ = {"schema": SCHEMA}
+
+    geom = mapped_column(Geometry("MULTIPOINT", srid=4326))
+    name = mapped_column(String, nullable=True)
+    type = mapped_column("cat_name", String, nullable=True)
+
+
+class PoiOsmPoint(Base, SpatialMixin):
+    """POI из OpenStreetMap: точечные объекты (кафе, музеи и т.д.)."""
+
+    __tablename__ = "_poi_osm_point"      # было: "_poi-osm-point"
+    __table_args__ = {"schema": SCHEMA}
+
+    geom = mapped_column(Geometry("MULTIPOINT", srid=4326))
+    name = mapped_column(String, nullable=True)
+    type = mapped_column(String(50), nullable=True)
+
+
+class PoiOsmPolygon(Base, SpatialMixin):
+    """POI из OpenStreetMap: площадные объекты (контуры зданий, парков)."""
+
+    __tablename__ = "_poi_osm_polygon"    # было: "_poi-osm-point"
+    __table_args__ = {"schema": SCHEMA}
+
+    geom = mapped_column(Geometry("MULTIPOLYGON", srid=4326))
+    name = mapped_column(String, nullable=True)
+    type = mapped_column(String(50), nullable=True)
+
+
+class User(Base):
+    """Пользователь приложения. Пароль хранится только в виде bcrypt-хэша."""
+
+    __tablename__ = "users"
+    __table_args__ = {"schema": SCHEMA}
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(255), unique=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class UserPoi(Base):
+    """Пользовательская точка на карте.
+
+    owner_id nullable: точки, созданные до появления авторизации,
+    остаются «ничьими» — видны всем, но не редактируются никем.
+    """
+
+    __tablename__ = "user_pois"
+    __table_args__ = {"schema": SCHEMA}
+
+    fid: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    type: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    owner_id: Mapped[int | None] = mapped_column(
+        ForeignKey(f"{SCHEMA}.users.id"), nullable=True
+    )
+    geom = mapped_column(Geometry("MULTIPOINT", srid=4326))
+
+
+class RouteEdge(Base):
+    """Ребро графа маршрутизации (пешеход + автомобиль).
+
+    Таблицу создаёт и наполняет само приложение при старте: из слоя
+    highway_line_osm дампятся отдельные отрезки LineString. Колонки
+    source/target и таблицу вершин добавляет pgRouting (pgr_createTopology),
+    поэтому в маппинге они не объявлены — обращения к ним идут сырым SQL.
+
+    highway — категория дороги из колонки HIGHWAY источника (lower);
+    oneway — одностороннее движение (для автомобиля reverse_cost = -1);
+    car_speed — скорость профиля, км/ч; NULL у непроезжих категорий.
+    """
+
+    __tablename__ = "route_edges"
+    __table_args__ = {"schema": SCHEMA}
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    layer: Mapped[str] = mapped_column(String(16), index=True)
+    cost: Mapped[float | None] = mapped_column()  # длина ребра в метрах
+    highway: Mapped[str | None] = mapped_column(String(32), index=True)
+    oneway: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default="false", default=False)
+    car_speed: Mapped[float | None] = mapped_column()
+    geom = mapped_column(Geometry("MULTILINESTRING", srid=4326))
+
+
+9. queries.py:
+
+"""Радиальный поиск по слоям справочников POI.
+
+Тип объекта строится по фактическим колонкам таблицы (information_schema):
+у OSM-таблиц колонки type нет, категория собирается из тегов
+(amenity, leisure, tourism...), у Foursquare — из cat_name,
+у Overture — из basic_cat (запасной вариант categories->>'primary').
+
+Схему таблиц берём из модели, если она задана явно; иначе ищем по имени
+таблицы без фильтра по схеме — current_schema() соединения может
+указывать не туда, где реально живут таблицы (search_path).
+
+Для таблиц с нестандартной схемой (нет колонки name или type) работает
+реестр _TABLE_EXPRS: nearby_stmt берёт из него выражения имени и типа,
+а флаг dedup_fid — для таблиц «одна строка — одна категория»:
+их строки схлопываются через DISTINCT ON (fid).
+"""
+
+import logging
+
+from geoalchemy2 import Geography
+from sqlalchemy import cast, func, inspect as sa_inspect, literal_column, select, text
+from sqlalchemy.orm import aliased
+
+logger = logging.getLogger(__name__)
+
+#: Система координат WGS 84 (GPS).
+SRID = 4326
+
+#: OSM-колонки-категории: первая непустая считается типом объекта.
+OSM_CATEGORY_COLUMNS = ("amenity", "leisure", "tourism", "shop", "office", "man_made")
+
+#: Кэш фактических колонок таблиц — заполняется один раз за жизнь процесса.
+_columns_cache: dict[type, set[str]] = {}
+
+
+async def table_columns(session, model) -> set[str]:
+    """Фактический набор колонок таблицы из information_schema, с кэшем.
+
+    ORM-модель может отображать атрибуты на колонки, которых в БД нет
+    (как type у PoiOsmPoint) — опираемся на реальную схему, а не на маппинг.
+    """
+    cols = _columns_cache.get(model)
+    if cols is None:
+        if model.__table__.schema:
+            where = "table_schema = :schema AND table_name = :name"
+            params = {"schema": model.__table__.schema, "name": model.__tablename__}
+        else:
+            where = "table_name = :name"
+            params = {"name": model.__tablename__}
+        rows = await session.execute(
+            text(f"SELECT column_name FROM information_schema.columns WHERE {where}"),
+            params,
+        )
+        cols = {r[0] for r in rows}
+        if not cols:
+            logger.warning(
+                "table_columns: для таблицы %r (schema=%r) колонки не найдены — "
+                "тип объекта будет заменён на имя",
+                model.__tablename__, model.__table__.schema,
+            )
+        else:
+            logger.info("table_columns: %s → %s", model.__tablename__, sorted(cols))
+        _columns_cache[model] = cols
+    return cols
+
+
+def _table_ref(tbl) -> str:
+    """Имя таблицы в SQL с учётом алиаса: у aliased(model, name='t')
+    это 't', у обычного класса — имя таблицы.
+
+    getattr(tbl, 'name') не подходит: на алиасе он вернёт
+    инструментированный атрибут модели name (repr вида
+    aliased(PoiOsmPoint).name), а не строку 't'.
+    """
+    info = sa_inspect(tbl)
+    alias = getattr(info, "name", None)
+    if not alias or alias == tbl.__table__.name:
+        return tbl.__table__.name
+    return alias
+
+
+def _col(tbl, name: str):
+    """Ссылка на колонку таблицы: из маппинга, а если модель её не
+    объявляет — как SQL-фрагмент с алиасом таблицы (t.<колонка>)."""
+    try:
+        return tbl.__table__.c[name]
+    except KeyError:
+        return literal_column(f"{_table_ref(tbl)}.{name}")
+
+
+def type_expr(tbl, columns: set[str]):
+    """Выражение «типа объекта» с учётом реальных колонок таблицы.
+
+    Приоритет: колонка type → cat_name (Foursquare) → первая непустая
+    из OSM-категорий → osm_type (node/way). None, если не вычислим.
+    """
+    if "type" in columns:
+        return _col(tbl, "type")
+    if "cat_name" in columns:
+        return _col(tbl, "cat_name")
+    cats = [_col(tbl, c) for c in OSM_CATEGORY_COLUMNS if c in columns]
+    if cats:
+        return func.coalesce(*cats)
+    if "osm_type" in columns:
+        return _col(tbl, "osm_type")
+    return None
+
+
+def _overture_type(tbl):
+    """Тип объекта Overture: basic_cat, а если пуст — categories->>'primary'.
+
+    categories — JSONB вида {"primary": "...", "alternate": [...]},
+    так что «primary» достаём оператором ->>.
+    """
+    ref = _table_ref(tbl)
+    return func.coalesce(
+        _col(tbl, "basic_cat"),
+        literal_column(f"{ref}.categories->>'primary'"),
+    )
+
+
+def _overture_name(tbl):
+    """Имя объекта Overture: names_pri — простая текстовая колонка
+    с primary-именем; запасной вариант — brand."""
+    return func.coalesce(_col(tbl, "names_pri"), _col(tbl, "brand"), "—")
+
+
+#: Реестр таблиц с нестандартной схемой: выражения имени и типа,
+#: которые nearby_stmt использует вместо общих type_expr/tbl.name,
+#: а также флаг dedup_fid для таблиц «одна строка — одна категория»
+#: (Foursquare хранит по строке на каждую категорию места).
+_TABLE_EXPRS: dict[str, dict] = {
+    "_poi_overture_point": {"type": _overture_type, "name": _overture_name},
+    "_poi_fsq_point": {"dedup_fid": True},
+}
+
+
+async def nearby_stmt(session, model, lat: float, lon: float,
+                      radius_m: float, limit: int):
+    """Строит запрос радиального поиска по слою справочника.
+
+    Радиус в метрах: геометрия приводится к geography, где ST_Distance
+    и ST_DWithin считают в метрах на референц-эллипсоиде WGS 84.
+    Приведение делается без geometry_type: геометрии в таблицах
+    могут быть и POINT, и MULTIPOINT, а фиксированный тип в cast
+    вызывает у PostgreSQL «Geometry type does not match column type».
+    Координаты берём через ST_Centroid: ST_Y/ST_X напрямую принимают
+    только POINT и падают на MULTIPOINT с ошибкой
+    «Argument to ST_Y() must have type POINT».
+
+    Для таблиц с флагом dedup_fid строки одного объекта схлопываются
+    через DISTINCT ON (fid): остаётся ближайшая к точке строка каждого
+    объекта, финальная сортировка по расстоянию — в подзапросе.
+
+    Имя и тип всегда оборачиваются в coalesce(..., '—'), чтобы в ответ
+    не попадали NULL.
+    """
+    columns = await table_columns(session, model)
+    tbl = aliased(model, name="t")
+
+    point = func.ST_SetSRID(func.ST_MakePoint(lon, lat), SRID)
+    geom_geog = cast(tbl.geom, Geography())
+    point_geog = cast(point, Geography())
+
+    distance_m = func.ST_Distance(geom_geog, point_geog).label("distance_m")
+
+    extra = _TABLE_EXPRS.get(model.__tablename__, {})
+    if "type" in extra:
+        t_expr = extra["type"](tbl)
+    else:
+        t_expr = type_expr(tbl, columns)
+
+    if "name" in extra:
+        name_expr = extra["name"](tbl)
+    else:
+        name_expr = tbl.name if hasattr(tbl, "name") else None
+
+    if t_expr is None:
+        t_expr = func.coalesce(name_expr, "—") if name_expr is not None else literal_column("'—'")
+
+    if name_expr is None:
+        name_expr = literal_column("'—'")
+
+    stmt = (
+        select(
+            tbl.fid,
+            func.ST_Y(func.ST_Centroid(tbl.geom)).label("lat"),
+            func.ST_X(func.ST_Centroid(tbl.geom)).label("lon"),
+            func.coalesce(name_expr, "—").label("name"),
+            func.coalesce(t_expr, "—").label("type"),
+            distance_m,
+        )
+        .where(func.ST_DWithin(geom_geog, point_geog, radius_m))
+    )
+
+    if "dedup_fid" in extra:
+        # DISTINCT ON требует, чтобы сортировка начиналась с fid:
+        # выбираем ближайшую к точке строку каждого объекта.
+        inner = stmt.distinct(tbl.fid).order_by(tbl.fid, distance_m.asc()).subquery()
+        return select(inner).order_by(inner.c.distance_m.asc()).limit(limit)
+
+    return stmt.order_by(distance_m.asc()).limit(limit)
+
+
+10. routing.py:
+
+"""Маршрутизация: сборка графа и поиск пути (пешеход и автомобиль).
+
+Сеть строится один раз при старте из слоя дорог highway_line_osm
+(схема map_app1): дампится до отдельных LineString и складывается в
+собственную таблицу route_edges, pgRouting строит по ней топологию
+(source/target + таблица вершин). Исходные справочники не изменяются.
+Категория дороги берётся из колонки HIGHWAY исходной таблицы;
+значения приводятся к нижнему регистру при загрузке.
+
+Пешеход — pgr_dijkstra по неориентированному графу: направление
+односторонних улиц не важно. Автомобиль — направленный граф: рёбра
+с oneway не проходятся в обратную сторону (reverse_cost = -1),
+непроезжие категории (тротуары, лестницы и т. п.) получают
+car_speed IS NULL и отсекаются фильтром. Время считается по профилю
+скоростей категорий HIGHWAY; «последняя миля» от кликнутой точки до
+ближайшей вершины графа — прямая (пешком или на малой скорости).
+"""
+
+import json
+import logging
+import math
+
+from sqlalchemy import text
+
+from database import SCHEMA
+from models import RouteEdge
+
+logger = logging.getLogger(__name__)
+
+SRID = 4326
+
+#: Ключ слоя → имя исходной таблицы в схеме SCHEMA.
+#: Граф дорожной сети проекта — highway_line_osm. При добавлении других
+#: слоёв (например, муниципального) нужно дописать пару "ключ": "таблица".
+HIGHWAY_TABLES = {
+    "osm": "highway_line_osm",
+}
+
+#: Категории OSM (колонка HIGHWAY), по которым пешеходу идти нельзя. motorway/motorway_link оставлены для устойчивости — в этой выгрузке.
+# Их нет, но появятся в других без последствий.
+NOT_WALKABLE = (
+    "trunk", "trunk_link",          # магистральные дороги — движение по ним запрещено
+    "construction",                  # строящиеся дороги
+    "proposed",                      # спроектированные, ещё не построенные
+    "raceway",                       # гоночные трассы
+)
+
+#: Категории OSM, недоступные для автомобиля.
+NOT_DRIVABLE = (
+    "footway", "path", "steps", "pedestrian",   # пешеходная инфраструктура
+    "cycleway", "bridleway",                    # велосипедные и конные дорожки
+    "corridor", "platform",                     # проходы и платформы
+    "construction", "proposed",                 # несуществующие дороги
+    "raceway",                                  # гоночные трассы — нет общего доступа
+)
+
+#: Усреднённые скорости по категориям HIGHWAY, км/ч (городской профиль).
+CAR_SPEED_KMH = {
+    "motorway": 90, "motorway_link": 60,   # в выгрузке нет, но пусть будут
+    "trunk": 80, "trunk_link": 50,
+    "primary": 60, "primary_link": 40,
+    "secondary": 50, "secondary_link": 35,
+    "tertiary": 40, "tertiary_link": 30,
+    "unclassified": 30, "residential": 30, "road": 30,
+    "living_street": 15, "service": 20, "track": 20,
+    "raceway": 40,   # на случай снятия запрета: это всё же дороги
+}
+DEFAULT_CAR_SPEED_KMH = 30
+
+#: Допуск стыковки концов отрезков в градусах (~1 м).
+TOPOLOGY_TOLERANCE = 1e-5
+
+#: Средняя скорость пешехода, м/с (~4.9 км/ч).
+WALK_SPEED_MPS = 1.35
+
+MODES = ("walk", "car")
+
+EDGES_TABLE = f"{SCHEMA}.route_edges"
+VERTICES_TABLE = f"{SCHEMA}.route_edges_vertices_pgr"
+
+
+class RoutingNotReady(Exception):
+    """Граф маршрутизации недоступен: нет pgRouting или сеть пуста."""
+
+
+def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Расстояние между двумя точками WGS 84 в метрах."""
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = p2 - p1
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+async def _columns(conn, schema_name: str, table: str) -> set[str]:
+    rows = (await conn.execute(text(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema = :schema AND table_name = :name"
+    ), {"schema": schema_name, "name": table})).all()
+    return {r[0] for r in rows}
+
+
+def _find_column(cols: set[str], wanted: str) -> str | None:
+    """Фактическое имя колонки без учёта регистра ('HIGHWAY' → 'HIGHWAY')."""
+    lowered = {c.lower(): c for c in cols}
+    return lowered.get(wanted.lower())
+
+
+async def _find_source_table(conn, table: str) -> tuple[str, str] | None:
+    """Ищет слой дорог в geometry_columns: схема проекта или public.
+
+    Возвращает (schema, имя геометрической колонки), если тип — LINESTRING
+    или MULTILINESTRING. Не угадываем имя колонки — берём фактическое.
+    """
+    rows = (await conn.execute(text(
+        "SELECT f_table_schema, f_geometry_column, type FROM geometry_columns "
+        "WHERE f_table_name = :name"
+    ), {"name": table})).all()
+    preferred = [r for r in rows if r[0] == SCHEMA] or rows
+    for schema_name, geomcol, gtype in preferred:
+        if (gtype or "").upper().endswith("LINESTRING"):
+            return schema_name, geomcol
+    return None
+
+
+async def _load_layer(conn, layer: str, table: str) -> None:
+    filled = (await conn.execute(text(
+        f"SELECT count(*) FROM {EDGES_TABLE} WHERE layer = :layer"
+    ), {"layer": layer})).scalar()
+    if filled:
+        logger.info("routing: слой %s уже загружен (%s рёбер)", layer, filled)
+        return
+
+    src = await _find_source_table(conn, table)
+    if src is None:
+        logger.warning(
+            "routing: таблица %s не найдена или без линейной геометрии — слой %s пропущен",
+            table, layer,
+        )
+        return
+    schema_name, geomcol = src
+
+    cols = await _columns(conn, schema_name, table)
+
+    # Категория дороги — колонка HIGHWAY (регистр имени не важен:
+    # информация_schema хранит фактическое написание).
+    cat_col = _find_column(cols, "highway")
+
+    where = ["ST_SRID(seg.g) = 4326", "NOT ST_IsEmpty(seg.g)"]
+
+    # Переносим категорию и признак односторонности, если они есть:
+    # они нужны для автомобильного профиля. Категория приводится к
+    # нижнему регистру — фильтры и профиль скоростей сравнивают уже
+    # нормализованные значения.
+    extra_select = ""
+    if cat_col:
+        extra_select += f", LOWER(src.\"{cat_col}\")"
+    oneway_col = _find_column(cols, "oneway")
+    if oneway_col:
+        # yes/true/1 — односторонняя; '-1' (reverse) для простоты трактуем
+        # как двустороннюю, тегов maxspeed:forward/backward не разбираем.
+        extra_select += f", (src.\"{oneway_col}\"::text IN ('yes', 'true', '1'))"
+
+    logger.info("routing: загружаем слой %s из %s.%s", layer, schema_name, table)
+    await conn.execute(text(f"""
+        INSERT INTO {EDGES_TABLE} (layer, geom{extra_select})
+        SELECT :layer, seg.g{extra_select}
+        FROM {schema_name}."{table}" src
+        CROSS JOIN LATERAL (SELECT (ST_Dump(src.{geomcol})).geom AS g) seg
+        WHERE {' AND '.join(where)}
+    """), {"layer": layer})
+
+    await conn.execute(text(
+        f"UPDATE {EDGES_TABLE} SET cost = ST_Length(geom::geography) "
+        "WHERE layer = :layer AND cost IS NULL"
+    ), {"layer": layer})
+
+    # Профиль скоростей для автомобиля: непроезжим категориям — NULL
+    # (именно NULL, а не дефолт: фильтр car_speed IS NOT NULL отсекает их
+    # из car-графа), остальным — скорость категории или дефолт.
+    non_drivable = ", ".join(f"'{c}'" for c in NOT_DRIVABLE)
+    cases = " ".join(f"WHEN '{c}' THEN {s}" for c, s in CAR_SPEED_KMH.items())
+    await conn.execute(text(
+        f"UPDATE {EDGES_TABLE} SET car_speed = "
+        f"CASE WHEN highway IN ({non_drivable}) THEN NULL "
+        f"ELSE COALESCE(CASE highway {cases} END, {DEFAULT_CAR_SPEED_KMH}) END "
+        "WHERE layer = :layer"
+    ), {"layer": layer})
+
+    # pgr_createTopology добавляет source/target и таблицу вершин. Первый
+    # запуск размечает рёбра первого слоя, второй добирает оставшиеся
+    # (clean := false не пересоздаёт уже размеченные строки).
+    await conn.execute(text(
+        "SELECT pgr_createTopology(:table, :tol, 'geom', 'id', rows_where := :rows)"
+    ), {"table": EDGES_TABLE, "tol": TOPOLOGY_TOLERANCE, "rows": f"layer = '{layer}'"})
+
+    await conn.execute(text(
+        f"CREATE INDEX IF NOT EXISTS route_edges_src_idx ON {EDGES_TABLE} (source)"))
+    await conn.execute(text(
+        f"CREATE INDEX IF NOT EXISTS route_edges_tgt_idx ON {EDGES_TABLE} (target)"))
+    await conn.execute(text(
+        f"CREATE INDEX IF NOT EXISTS route_edges_vert_gix "
+        f"ON {VERTICES_TABLE} USING gist (the_geom)"))
+
+
+async def ensure_route_network(conn) -> None:
+    """Создаёт pgRouting и собирает граф, если он ещё пуст.
+
+    Вызывается в lifespan после create_all (route_edges уже существует).
+    """
+    await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pgrouting"))
+
+    # Колонки для автомобильного режима. create_all не добавит их в уже
+    # существующую таблицу — добавляем идемпотентно.
+    await conn.execute(text(f"""
+        ALTER TABLE {EDGES_TABLE}
+            ADD COLUMN IF NOT EXISTS highway text,
+            ADD COLUMN IF NOT EXISTS oneway boolean NOT NULL DEFAULT false,
+            ADD COLUMN IF NOT EXISTS car_speed double precision
+    """))
+
+    for layer, table in HIGHWAY_TABLES.items():
+        await _load_layer(conn, layer, table)
+    total = (await conn.execute(text(f"SELECT count(*) FROM {EDGES_TABLE}"))).scalar()
+    logger.info("routing: граф готов, рёбер: %s", total)
+
+
+def _vertex_filter_sql(layer: str, mode: str) -> str:
+    """Подзапрос рёбер, пригодных для режима (для привязки вершин).
+
+    Вершина считается подходящей, если к ней примыкает хотя бы одно
+    ребро этого режима: для авто — ребро с car_speed IS NOT NULL,
+    для пешехода — ребро не из NOT_WALKABLE.
+    """
+    if mode == "car":
+        cond = "car_speed IS NOT NULL"
+    else:
+        bad = ", ".join(f"'{c}'" for c in NOT_WALKABLE)
+        cond = f"(highway IS NULL OR highway NOT IN ({bad}))"
+    return (f"SELECT source FROM {EDGES_TABLE} WHERE layer = :layer AND {cond} "
+            f"UNION SELECT target FROM {EDGES_TABLE} WHERE layer = :layer AND {cond}")
+
+
+async def _nearest_vertex(session, lat: float, lon: float,
+                          mode: str = "walk") -> tuple[int, float] | None:
+    """Ближайшая вершина графа для режима: (id, метры) или None.
+
+    KNN-оператор <-> идёт по GiST. Для авто привязываемся только к
+    вершинам с проезжими рёбрами — иначе Дijkstra не стартует с
+    вершины тротуара, у которого нет автомобильного продолжения.
+    Если же вершин в таблице нет вовсе — граф не построен,
+    это RoutingNotReady.
+    """
+    row = (await session.execute(text(
+        f"SELECT id, ST_Distance(the_geom::geography, "
+        f"ST_SetSRID(ST_MakePoint(:lon, :lat), {SRID})::geography) AS d "
+        f"FROM {VERTICES_TABLE} "
+        f"WHERE id IN ({_vertex_filter_sql(layer='osm', mode=mode)}) "
+        f"ORDER BY the_geom <-> ST_SetSRID(ST_MakePoint(:lon, :lat), {SRID}) LIMIT 1"
+    ), {"lat": lat, "lon": lon, "layer": "osm"})).first()
+    if row is None:
+        total = (await session.execute(
+            text(f"SELECT count(*) FROM {VERTICES_TABLE}"))).scalar()
+        if not total:
+            raise RoutingNotReady(f"Таблица вершин {VERTICES_TABLE} пуста")
+        return None
+    return row.id, float(row.d)
+
+
+def _oriented_parts(geom: dict, prev_pt: list[float]) -> list:
+    """Части геометрии в направлении маршрута.
+
+    Работает и с LineString, и с MultiLineString: у второй складываем
+    отдельные части, у первой координаты уже являются частью из одной
+    линии. Сторона ребра, чья первая точка ближе к предыдущей точке
+    пути, становится началом — иначе линия рисуется «лесенкой».
+    """
+    if geom.get("type") == "LineString":
+        parts = [geom.get("coordinates") or []]
+    else:
+        parts = geom.get("coordinates") or []
+    if not parts or not parts[0]:
+        return []
+    first, last = parts[0][0], parts[-1][-1]
+    d_fwd = (first[0] - prev_pt[0]) ** 2 + (first[1] - prev_pt[1]) ** 2
+    d_rev = (last[0] - prev_pt[0]) ** 2 + (last[1] - prev_pt[1]) ** 2
+    if d_rev < d_fwd:
+        return [part[::-1] for part in reversed(parts)]
+    return parts
+
+
+def _edges_sql(layer: str, mode: str) -> str:
+    """SQL для pgr_dijkstra: фильтр категорий и направление под режим.
+
+    В route_edges категория хранится в нижнем регистре (lower() при
+    загрузке), поэтому сравнивать можно напрямую со словарями выше.
+    reverse_cost = -1 делает односторонние рёбра непроходимыми в
+    обратную сторону; для двусторонних reverse_cost равен cost.
+    """
+    conds = []
+    if layer in HIGHWAY_TABLES:
+        conds.append(f"layer = '{layer}'")
+    if mode == "walk":
+        bad = ", ".join(f"'{c}'" for c in NOT_WALKABLE)
+        conds.append(f"(highway IS NULL OR highway NOT IN ({bad}))")
+        cols = "id, source, target, cost"
+    else:
+        conds.append("car_speed IS NOT NULL")
+        cols = ("id, source, target, cost, "
+                "CASE WHEN oneway THEN -1 ELSE cost END AS reverse_cost")
+    return f"SELECT {cols} FROM {EDGES_TABLE} WHERE {' AND '.join(conds)}"
+
+
+async def find_route(session, layer: str, lat1: float, lon1: float,
+                     lat2: float, lon2: float, mode: str = "walk") -> dict | None:
+    """Маршрут между двумя точками. mode: 'walk' или 'car'.
+
+    Возвращает GeoJSON FeatureCollection с одной фичей-линией и
+    метаданными (length_m, time_min, snapped_m, warnings).
+    None — путь не найден; RoutingNotReady — граф не построен.
+    """
+    if mode not in MODES:
+        mode = "walk"
+
+    snap_start = await _nearest_vertex(session, lat1, lon1, mode)
+    snap_end = await _nearest_vertex(session, lat2, lon2, mode)
+    if snap_start is None or snap_end is None:
+        # Рядом с точкой нет вершин подходящего режима (для авто —
+        # нет проезжих улиц) — маршрут невозможен.
+        return None
+    start_vid, start_dist = snap_start
+    end_vid, end_dist = snap_end
+
+    rows = (await session.execute(text(
+        "SELECT seq, node, edge, agg_cost "
+        "FROM pgr_dijkstra("
+        "CAST(:edges_sql AS text), "
+        "CAST(:start_vid AS bigint), "
+        "CAST(:end_vid AS bigint), "
+        "directed := CAST(:directed AS boolean)) "
+        "ORDER BY seq"
+    ), {
+        "edges_sql": _edges_sql(layer, mode),
+        "start_vid": start_vid,
+        "end_vid": end_vid,
+        "directed": mode == "car",
+    })).all()
+    if not rows:
+        return None
+
+    edge_ids = [r.edge for r in rows if r.edge != -1]
+    length_m = float(rows[-1].agg_cost or 0.0) + start_dist + end_dist
+
+    geoms: dict[int, dict] = {}
+    edge_meta: dict[int, tuple[float, float]] = {}  # id -> (длина, км/ч)
+    if edge_ids:
+        for r in (await session.execute(text(
+            f"SELECT id, ST_AsGeoJSON(geom, 6) AS gj, "
+            f"ST_Length(geom::geography) AS len, "
+            f"COALESCE(car_speed, {DEFAULT_CAR_SPEED_KMH}) AS speed "
+            f"FROM {EDGES_TABLE} WHERE id = ANY(:ids)"
+        ), {"ids": edge_ids})).all():
+            geoms[r.id] = json.loads(r.gj)
+            edge_meta[r.id] = (float(r.len), float(r.speed))
+
+    coords: list[list[float]] = [[lon1, lat1]]
+    for eid in edge_ids:
+        geom = geoms.get(eid)
+        if not geom:
+            continue
+        for part in _oriented_parts(geom, coords[-1]):
+            for pt in part:
+                if pt != coords[-1]:
+                    coords.append(pt)
+    coords.append([lon2, lat2])
+
+    # Время: пешеход — по средней скорости; автомобиль — по скорости
+    # каждой категории на её участке. «Последняя миля» (подъезд от клика
+    # до ближайшей вершины) считается на пешеходной скорости.
+    if mode == "car":
+        time_s = (start_dist + end_dist) / WALK_SPEED_MPS
+        for eid in edge_ids:
+            edge_len, speed = edge_meta.get(eid, (0.0, float(DEFAULT_CAR_SPEED_KMH)))
+            time_s += edge_len / (speed / 3.6)
+        length_m = sum(edge_meta.get(eid, (0.0, 0.0))[0] for eid in edge_ids) \
+            + start_dist + end_dist
+    else:
+        time_s = length_m / WALK_SPEED_MPS
+
+    warnings = []
+    if start_dist > 300:
+        warnings.append(f"старт в {round(start_dist)} м от дорожной сети")
+    if end_dist > 300:
+        warnings.append(f"финиш в {round(end_dist)} м от дорожной сети")
+
+    return {
+        "type": "FeatureCollection",
+        "length_m": round(length_m),
+        "time_min": round(time_s / 60, 1),
+        "snapped_m": {"start": round(start_dist), "end": round(end_dist)},
+        "warnings": warnings,
+        "features": [{
+            "type": "Feature",
+            "properties": {"kind": "route", "layer": layer, "mode": mode},
+            "geometry": {"type": "LineString", "coordinates": coords},
+        }],
+    }
+
+
+11. schemas.py:
+
+"""Pydantic-схемы: контракт входа и выхода API.
+
+Классы описывают тела запросов и формы ответов; валидация типов,
+диапазонов координат и длин строк выполняется до входа в эндпоинт.
+"""
+
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+#: Допустимые категории точек; согласованы с <select> на фронтенде.
+POI_TYPES = Literal["other", "sight", "park", "museum"]
+
+
+class POICreate(BaseModel):
+    """Тело POST /api/pois: создание точки."""
+
+    name: str | None = Field(None, max_length=255)
+    type: POI_TYPES = "other"
+    lat: float = Field(ge=-90, le=90, description="Широта")
+    lon: float = Field(ge=-180, le=180, description="Долгота")
+
+
+class POIUpdate(BaseModel):
+    """Тело PATCH /api/pois/{fid}: частичное обновление.
+
+    Клиент присылает только изменяемые поля. lat и lon меняются парой —
+    проверка парности делается в эндпоинте.
+    """
+
+    name: str | None = Field(None, max_length=255)
+    type: POI_TYPES | None = None
+    lat: float | None = Field(None, ge=-90, le=90)
+    lon: float | None = Field(None, ge=-180, le=180)
+
+
+class POIOut(BaseModel):
+    """Точка в ответе API. name может быть null, если не задан."""
+
+    id: int
+    lat: float
+    lon: float
+    name: str | None
+    type: str | None = "other"
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class POIListOut(BaseModel):
+    """Обёртка списка точек: массив + фактическое число записей страницы."""
+
+    items: list[POIOut]
+    count: int
+
+
+class UserCreate(BaseModel):
+    """Тело /api/auth/register и /api/auth/login."""
+
+    email: str = Field(max_length=255)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class TokenOut(BaseModel):
+    """Ответ /api/auth/login: JWT-токен доступа."""
+
+    access_token: str
+    token_type: str = "bearer"
+
+
+12. security.py:
+
+"""Криптографические примитивы: хэширование паролей и JWT-токены.
+
+Пароли — bcrypt напрямую (без passlib: библиотека не обновляется с 2020
+года и несовместима с bcrypt 4.1+). Токены — HS256 с TTL 12 часов.
+"""
+
+import os
+from datetime import datetime, timedelta, timezone
+
+import bcrypt
+import jwt
+from dotenv import load_dotenv
+
+# Читает .env из корня проекта (то место, откуда запускается main.py).
+# Вызов до чтения SECRET_KEY — иначе фолбэк сработает раньше, чем файл.
+load_dotenv()
+
+#: Секрет для подписи токенов. В продакшене задаётся только через окружение;
+#: dev-фолбэк годится исключительно для локальной разработки.
+SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-change-me")
+ALGORITHM = "HS256"
+TOKEN_TTL = timedelta(hours=12)
+
+
+def hash_password(password: str) -> str:
+    """Вычисляет bcrypt-хэш пароля для хранения в БД."""
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+
+
+def verify_password(password: str, password_hash: str) -> bool:
+    """Проверяет пароль против сохранённого bcrypt-хэша."""
+    return bcrypt.checkpw(password.encode(), password_hash.encode())
+
+
+def create_token(user_id: int) -> str:
+    """Создаёт JWT доступа для пользователя со сроком жизни TOKEN_TTL.
+
+    Args:
+        user_id: Идентификатор пользователя, кладётся в claim sub.
+
+    Returns:
+        Подписанный JWT-токен строкой.
+    """
+    payload = {"sub": str(user_id), "exp": datetime.now(timezone.utc) + TOKEN_TTL}
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def decode_token(token: str) -> int:
+    """Разбирает и проверяет JWT, возвращает id пользователя.
+
+    Бросает jwt.InvalidTokenError при неверной подписи или истёкшем
+    сроке — вызывающий код обязан это перехватить.
+    """
+    payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+    return int(payload["sub"])
+
+
