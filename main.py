@@ -97,5 +97,16 @@ async def index():
 
 
 if __name__ == '__main__':
+    import subprocess
+    import sys
     import uvicorn
+
+    print("Прогон тестов перед запуском сервера...")
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "tests", "-q", "--no-header"],
+    )
+    if result.returncode != 0:
+        sys.exit("Тесты не прошли — сервер не запущен. "
+                 "Полный вывод: pytest -v")
+
     uvicorn.run(app, host="0.0.0.0", port=8000)

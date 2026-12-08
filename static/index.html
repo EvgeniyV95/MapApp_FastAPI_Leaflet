@@ -421,6 +421,14 @@ async function refreshLayer(key) {
 const { group } = layerFor(key);
 const params = new URLSearchParams({ bbox: currentBbox(), limit: 5000 });
 const resp = await fetch(`${LAYER_CFG[key].url}?${params}`, { headers: authHeaders() });
+// ИЗМЕНЕНО: 401 — слой требует входа (наши точки). Это нормальная
+// ситуация для неавторизованного пользователя, а не ошибка:
+// тихо чистим слой и выходим, без красного тоста.
+if (resp.status === 401) {
+group.clearLayers();
+if (map.hasLayer(group)) map.removeLayer(group);
+return;
+}
 if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
 const geojson = await resp.json();
 
@@ -738,6 +746,9 @@ if (data.access_token) {
 localStorage.setItem('token', data.access_token);
 localStorage.setItem('email', email);
 toast('Вы вошли', 'ok');
+// ИЗМЕНЕНО: после входа слой «Мои точки» подтягивается сразу,
+// а не дожидается следующего перемещения карты
+if (document.getElementById('lyr_user').checked) toggleLayer('user', true);
 } else {
 toast('Зарегистрирован — теперь войдите', 'info');
 }
@@ -751,6 +762,11 @@ document.getElementById('btn_logout').addEventListener('click', () => {
 localStorage.removeItem('token');
 localStorage.removeItem('email');
 updateAuthUI();
+// ИЗМЕНЕНО: после выхода слой «Мои точки» уходит с карты и чистится —
+// чужие под чужим токеном данные оставлять на экране нельзя
+const { group } = layerFor('user');
+group.clearLayers();
+if (map.hasLayer(group)) map.removeLayer(group);
 toast('Вы вышли', 'info');
 });
 
