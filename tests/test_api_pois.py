@@ -134,8 +134,6 @@ async def test_geojson_layer_shape(client, user):
     assert "fid" not in feature["properties"]
 
 
-@pytest.mark.xfail(reason="GET /api/pois и pois-geojson не фильтруют по owner_id — "
-                          "точки всех пользователей видны каждому (см. обзор кода)")
 async def test_user_pois_are_private(client, user, other_user):
     other_poi = await _create(client, other_user["headers"], name="Чужая")
     r = await client.get("/api/pois", headers=user["headers"])

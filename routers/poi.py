@@ -130,6 +130,7 @@ async def get_pois_nearby(  # объявлен ДО /{fid}: иначе "nearby" 
 @router.get("/pois-geojson")
 async def get_pois_geojson(
     limit: int = Query(5000, ge=1, le=USER_POI_LIMIT_MAX),
+    user: User = Depends(require_user),
     session: AsyncSession = Depends(get_session),
 ):
     """Слой своих точек в формате GeoJSON FeatureCollection.
@@ -153,12 +154,15 @@ async def get_pois_geojson(
             .op("-")("fid")
             .label("properties"),
         )
+        .where(tbl.owner_id == user.id)
         .order_by(tbl.fid)
         .limit(limit)
     )
     rows = (await session.execute(stmt)).all()
 
-    total = await session.scalar(select(func.count()).select_from(UserPoi))
+    total = await session.scalar(
+        select(func.count()).select_from(UserPoi).where(UserPoi.owner_id == user.id)
+    )
     if not rows and total:
         # Слой пуст, хотя записи в таблице есть: обычно геометрия лежит
         # не в SRID 4326. ST_AsGeoJSON сам по себе не падает, но bbox-фильтр
