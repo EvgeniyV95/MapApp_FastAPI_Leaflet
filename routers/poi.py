@@ -116,7 +116,7 @@ async def get_pois_nearby(  # объявлен ДО /{fid}: иначе "nearby" 
     Возвращает точки в радиусе radius_m метров от (lat, lon),
     отсортированные по удалённости, с полем distance_m (метры, округлённые).
     """
-    stmt = nearby_stmt(UserPoi, lat, lon, radius_m, limit)
+    stmt = await nearby_stmt(session, UserPoi, lat, lon, radius_m, limit)
     rows = (await session.execute(stmt)).all()
     return [
         {"id": r.fid, "lat": r.lat, "lon": r.lon,
@@ -145,7 +145,7 @@ async def get_pois_geojson(
     stmt = (
         select(
             tbl.fid,
-            func.ST_AsGeoJSON(tbl.geom, 6).label("geometry"),
+            func.ST_AsGeoJSON(func.ST_GeometryN(tbl.geom, 1), 6).label("geometry"),
             func.to_jsonb(literal_column('"t"'))
             .op("-")("geom")
             .op("-")("fid")
