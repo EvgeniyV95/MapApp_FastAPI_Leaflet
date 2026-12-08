@@ -75,6 +75,7 @@ async def get_pois(
     poi_type: str | None = Query(None, alias="type"),
     limit: int = Query(1000, ge=1, le=10000),
     offset: int = Query(0, ge=0),
+    user: User = Depends(require_user),
     session: AsyncSession = Depends(get_session),
 ):
     """Список точек с пагинацией и фильтром по категории.
@@ -91,6 +92,7 @@ async def get_pois(
             UserPoi.name,
             UserPoi.type,
         )
+        .where(UserPoi.owner_id == user.id)
         .order_by(UserPoi.fid)
         .limit(limit)
         .offset(offset)
