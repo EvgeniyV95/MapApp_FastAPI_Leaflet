@@ -48,31 +48,17 @@ async def test_layer_geojson_bbox_filter(client, session):
     await _insert_osm_point(session, "Кафе", "cafe", lat=54.7, lon=20.5)
     await _insert_osm_point(session, "Далеко", "shop", lat=55.0, lon=21.0)
 
-    async with session() as s:
-        rows = (await s.execute(text(
-            f'SELECT name, ST_AsText(geom), ST_SRID(geom) '
-            f'FROM "{SCHEMA}"._poi_osm_point'))).all()
-        n_in = (await s.execute(text(
-            f'SELECT count(*) FROM "{SCHEMA}"._poi_osm_point '
-            f"WHERE geom && ST_MakeEnvelope(20.4, 54.6, 20.6, 54.8, 4326)"))).scalar()
-        print("\n--- ДИАГНОСТИКА ---")
-        print("Строки в таблице:", rows)
-        print("Прямой SQL: попадает в bbox:", n_in)
-
     r = await client.get("/api/layers/poi_osm_point?bbox=20.4,54.6,20.6,54.8")
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("application/geo+json")
     fc = r.json()
-    print("Ответ API:", [(f["properties"].get("name"), f["geometry"])
-                          for f in fc["features"]])
-    print("--- КОНЕЦ ДИАГНОСТИКИ ---")
-
     assert fc["type"] == "FeatureCollection"
     assert fc["count"] == 1
     feature = fc["features"][0]
     assert feature["properties"]["name"] == "Кафе"
     assert feature["properties"]["type"] == "cafe"
     assert feature["geometry"]["type"] == "Point"
+
 
 
 async def test_layer_truncated_flag(client, session):
