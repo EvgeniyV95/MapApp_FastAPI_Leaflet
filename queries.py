@@ -80,12 +80,20 @@ def _table_ref(tbl) -> str:
 
 
 def _col(tbl, name: str):
-    """Ссылка на колонку таблицы: из маппинга, а если модель её не
-    объявляет — как SQL-фрагмент с алиасом таблицы (t.<колонка>)."""
-    try:
-        return tbl.__table__.c[name]
-    except KeyError:
-        return literal_column(f"{_table_ref(tbl)}.{name}")
+    def _col(tbl, name: str):
+    """Ссылка на колонку таблицы с учётом алиаса.
+
+    Если модель объявляет атрибут — берём инструментированное
+    обращение: SQLAlchemy сам подставит алиас в SQL. Иначе строим
+    SQL-фрагмент вида t.<колонка> вручную (алиас уже подставлен).
+    tbl.__table__.c[name] здесь запрещён: он возвращает колонку
+    НЕалиасной таблицы, и она попадает в FROM вторым элементом —
+    запрос превращается в декартово произведение и дублирует строки.
+    """
+    if hasattr(tbl, name):
+        return getattr(tbl, name)
+    return literal_column(f"{_table_ref(tbl)}.{name}")
+
 
 
 def type_expr(tbl, columns: set[str]):
