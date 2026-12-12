@@ -91,7 +91,7 @@ async def require_user(user: User | None = Depends(get_current_user)) -> User:
     return user
 
 
-2. routers\layers.py:
+2. routers\layers.py: 
 
 """Геослои справочников POI: GeoJSON-отдача и радиальный поиск.
 
@@ -228,10 +228,14 @@ async def get_layer_geojson(
     columns = await table_columns(session, model)
     tbl = aliased(model, name="t")
 
+    geom_src = tbl.geom
+    if model.__table__.c["geom"].type.geometry_type == "MULTIPOINT":
+        geom_src = func.ST_GeometryN(tbl.geom, 1)
+
     stmt = (
         select(
             tbl.fid,
-            func.ST_AsGeoJSON(tbl.geom, 6).label("geometry"),
+            func.ST_AsGeoJSON(geom_src, 6).label("geometry"),
             _properties_expr(tbl, columns).label("properties"),
         )
         .limit(limit)
@@ -362,6 +366,7 @@ async def get_pois(
     poi_type: str | None = Query(None, alias="type"),
     limit: int = Query(1000, ge=1, le=10000),
     offset: int = Query(0, ge=0),
+    user: User = Depends(require_user),
     session: AsyncSession = Depends(get_session),
 ):
     """Список точек с пагинацией и фильтром по категории.
@@ -378,6 +383,7 @@ async def get_pois(
             UserPoi.name,
             UserPoi.type,
         )
+        .where(UserPoi.owner_id == user.id)
         .order_by(UserPoi.fid)
         .limit(limit)
         .offset(offset)
@@ -403,7 +409,7 @@ async def get_pois_nearby(  # объявлен ДО /{fid}: иначе "nearby" 
     Возвращает точки в радиусе radius_m метров от (lat, lon),
     отсортированные по удалённости, с полем distance_m (метры, округлённые).
     """
-    stmt = nearby_stmt(UserPoi, lat, lon, radius_m, limit)
+    stmt = await nearby_stmt(session, UserPoi, lat, lon, radius_m, limit)
     rows = (await session.execute(stmt)).all()
     return [
         {"id": r.fid, "lat": r.lat, "lon": r.lon,
@@ -415,6 +421,7 @@ async def get_pois_nearby(  # объявлен ДО /{fid}: иначе "nearby" 
 @router.get("/pois-geojson")
 async def get_pois_geojson(
     limit: int = Query(5000, ge=1, le=USER_POI_LIMIT_MAX),
+    user: User = Depends(require_user),
     session: AsyncSession = Depends(get_session),
 ):
     """Слой своих точек в формате GeoJSON FeatureCollection.
@@ -432,18 +439,21 @@ async def get_pois_geojson(
     stmt = (
         select(
             tbl.fid,
-            func.ST_AsGeoJSON(tbl.geom, 6).label("geometry"),
+            func.ST_AsGeoJSON(func.ST_GeometryN(tbl.geom, 1), 6).label("geometry"),
             func.to_jsonb(literal_column('"t"'))
             .op("-")("geom")
             .op("-")("fid")
             .label("properties"),
         )
+        .where(tbl.owner_id == user.id)
         .order_by(tbl.fid)
         .limit(limit)
     )
     rows = (await session.execute(stmt)).all()
 
-    total = await session.scalar(select(func.count()).select_from(UserPoi))
+    total = await session.scalar(
+        select(func.count()).select_from(UserPoi).where(UserPoi.owner_id == user.id)
+    )
     if not rows and total:
         # Слой пуст, хотя записи в таблице есть: обычно геометрия лежит
         # не в SRID 4326. ST_AsGeoJSON сам по себе не падает, но bbox-фильтр
@@ -1038,6 +1048,14 @@ async function refreshLayer(key) {
 const { group } = layerFor(key);
 const params = new URLSearchParams({ bbox: currentBbox(), limit: 5000 });
 const resp = await fetch(`${LAYER_CFG[key].url}?${params}`, { headers: authHeaders() });
+// ИЗМЕНЕНО: 401 — слой требует входа (наши точки). Это нормальная
+// ситуация для неавторизованного пользователя, а не ошибка:
+// тихо чистим слой и выходим, без красного тоста.
+if (resp.status === 401) {
+group.clearLayers();
+if (map.hasLayer(group)) map.removeLayer(group);
+return;
+}
 if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
 const geojson = await resp.json();
 
@@ -1355,6 +1373,9 @@ if (data.access_token) {
 localStorage.setItem('token', data.access_token);
 localStorage.setItem('email', email);
 toast('Вы вошли', 'ok');
+// ИЗМЕНЕНО: после входа слой «Мои точки» подтягивается сразу,
+// а не дожидается следующего перемещения карты
+if (document.getElementById('lyr_user').checked) toggleLayer('user', true);
 } else {
 toast('Зарегистрирован — теперь войдите', 'info');
 }
@@ -1368,6 +1389,11 @@ document.getElementById('btn_logout').addEventListener('click', () => {
 localStorage.removeItem('token');
 localStorage.removeItem('email');
 updateAuthUI();
+// ИЗМЕНЕНО: после выхода слой «Мои точки» уходит с карты и чистится —
+// чужие под чужим токеном данные оставлять на экране нельзя
+const { group } = layerFor('user');
+group.clearLayers();
+if (map.hasLayer(group)) map.removeLayer(group);
 toast('Вы вышли', 'info');
 });
 
@@ -1390,7 +1416,6 @@ toggleLayer('user', true);
 </script>
 </body>
 </html>
-
 
 
 6. database.py:
@@ -1542,7 +1567,18 @@ async def index():
 
 
 if __name__ == '__main__':
+    import subprocess
+    import sys
     import uvicorn
+
+    print("Прогон тестов перед запуском сервера...")
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "tests", "-q", "--no-header"],
+    )
+    if result.returncode != 0:
+        sys.exit("Тесты не прошли — сервер не запущен. "
+                 "Полный вывод: pytest -v")
+
     uvicorn.run(app, host="0.0.0.0", port=8000)
 
 
@@ -1675,9 +1711,7 @@ class RouteEdge(Base):
     geom = mapped_column(Geometry("MULTILINESTRING", srid=4326))
 
 
-9. queries.py:
-
-"""Радиальный поиск по слоям справочников POI.
+9. """Радиальный поиск по слоям справочников POI.
 
 Тип объекта строится по фактическим колонкам таблицы (information_schema):
 у OSM-таблиц колонки type нет, категория собирается из тегов
@@ -1759,12 +1793,19 @@ def _table_ref(tbl) -> str:
 
 
 def _col(tbl, name: str):
-    """Ссылка на колонку таблицы: из маппинга, а если модель её не
-    объявляет — как SQL-фрагмент с алиасом таблицы (t.<колонка>)."""
-    try:
-        return tbl.__table__.c[name]
-    except KeyError:
-        return literal_column(f"{_table_ref(tbl)}.{name}")
+    """Ссылка на колонку таблицы с учётом алиаса.
+
+    Если модель объявляет атрибут — берём инструментированное
+    обращение: SQLAlchemy сам подставит алиас в SQL. Иначе строим
+    SQL-фрагмент вида t.<колонка> вручную (алиас уже подставлен).
+    tbl.__table__.c[name] здесь запрещён: он возвращает колонку
+    НЕалиасной таблицы, и она попадает в FROM вторым элементом —
+    запрос превращается в декартово произведение и дублирует строки.
+    """
+    if hasattr(tbl, name):
+        return getattr(tbl, name)
+    return literal_column(f"{_table_ref(tbl)}.{name}")
+
 
 
 def type_expr(tbl, columns: set[str]):
@@ -2421,5 +2462,8 @@ def decode_token(token: str) -> int:
     """
     payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
     return int(payload["sub"])
+
+
+
 
 

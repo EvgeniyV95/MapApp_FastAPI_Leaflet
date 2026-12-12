@@ -1,0 +1,86 @@
+ROUTERS В FAST API
+Алиса
+Роутеры в FastAPI — это способ разбить большое приложение на модули: каждый блок эндпоинтов (например, «пользователи», «карты», «авторизация») живёт в своём файле, а потом всё подключается к главному приложению. За это отвечает класс APIRouter.
+
+Базовый пример
+Представим структуру проекта:
+
+text
+MapApp/
+├── main.py
+├── routers/
+│   ├── users.py
+│   └── maps.py
+Файл routers/users.py:
+
+python
+from fastapi import APIRouter
+
+router = APIRouter(
+    prefix="/users",          # общий префикс для всех эндпоинтов модуля
+    tags=["Users"],           # как сгруппируется в Swagger (/docs)
+)
+
+@router.get("/")                     # итог: GET /users/
+def list_users():
+    return [{"id": 1, "name": "Аня"}, {"id": 2, "name": "Олег"}]
+
+@router.get("/{user_id}")            # итог: GET /users/{user_id}
+def get_user(user_id: int):
+    return {"id": user_id, "name": "Аня"}
+
+@router.post("/")                    # итог: POST /users/
+def create_user(name: str):
+    return {"ok": True, "name": name}
+Файл routers/maps.py:
+
+python
+from fastapi import APIRouter
+
+router = APIRouter(prefix="/maps", tags=["Maps"])
+
+@router.get("/{map_id}")
+def get_map(map_id: int):
+    return {"map_id": map_id, "layers": ["osm", "satellite"]}
+Главный файл main.py — подключаем роутеры:
+
+python
+from fastapi import FastAPI
+from routers import users, maps
+
+app = FastAPI(title="MapApp")
+
+app.include_router(users.router)
+app.include_router(maps.router)
+Всё. Теперь /docs покажет сгруппированные эндпоинты: раздел Users и раздел Maps.
+
+Полезные опции при подключении
+Префикс и теги можно задавать и в момент подключения, а не в самом роутере:
+
+python
+app.include_router(users.router, prefix="/api/v1/users", tags=["Users"])
+Это удобно, если нужны версионированные API (/api/v1/...):
+
+python
+api_v1 = APIRouter(prefix="/api/v1")
+api_v1.include_router(users.router)
+api_v1.include_router(maps.router)
+app.include_router(api_v1)
+Также можно указать зависимости, общие для всех эндпоинтов роутера:
+
+python
+from fastapi import Depends
+from .auth import get_current_user
+
+router = APIRouter(
+    prefix="/admin",
+    tags=["Admin"],
+    dependencies=[Depends(get_current_user)],  # авторизация для всех сразу
+)
+С чего начать в вашем проекте
+Судя по пути MapApp_FastAPI_Leaflet, у вас одностраничное приложение с картой. Логично вынести в отдельные роутеры:
+
+routers/points.py — CRUD для точек на карте (GET/POST/DELETE);
+routers/maps.py — данные для слоёв карты;
+main.py — создание app, подключение роутеров и раздача статики для Leaflet.
+Если скинете текущий main.py (или его скелет), покажу, как аккуратно разнести его на роутеры без поломки существующих эндпоинтов.
